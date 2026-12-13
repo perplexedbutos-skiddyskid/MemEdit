@@ -19,10 +19,76 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executors
+
+/** One entry of the value-type picker. [key] is the token the native scanner understands. */
+private class ScanType(val key: String, val label: String, val range: String, val hint: String)
+
+private const val HINT_NUMBER = "number to search"
+private const val HINT_TEXT = "text to search"
+private const val HINT_HEX = "hex bytes, ?? = any byte, e.g. 48 65 ?? 6C"
+private const val HINT_INSN = "instruction bytes in memory order, hex"
+
+private val scanTypes = listOf(
+    ScanType("auto", "Auto", "every number type that fits the value (slow)", HINT_NUMBER),
+    ScanType("i32", "Dword", "-2,147,483,648 to 4,294,967,295", HINT_NUMBER),
+    ScanType("f32", "Float", "32-bit float", HINT_NUMBER),
+    ScanType("f64", "Double", "64-bit float", HINT_NUMBER),
+    ScanType("i16", "Word", "-32,768 to 65,535", HINT_NUMBER),
+    ScanType("i8", "Byte", "-128 to 255", HINT_NUMBER),
+    ScanType("i64", "Qword", "64-bit integer", HINT_NUMBER),
+    ScanType("xor", "Xor", "two adjacent dwords, value = first xor second", HINT_NUMBER),
+    ScanType("utf8", "Text UTF-8", "text as UTF-8 bytes", HINT_TEXT),
+    ScanType("utf16", "Text UTF-16LE", "text as UTF-16LE bytes", HINT_TEXT),
+    ScanType("hex", "HEX", "raw bytes, ?? matches any byte", HINT_HEX),
+    ScanType("textall", "Text UTF-8 + UTF-16LE", "the text in both encodings in one scan", HINT_TEXT),
+    ScanType("arm32", "ARM (x32)", "4-byte instruction encoding, hex", HINT_INSN),
+    ScanType("thumb", "Thumb", "2 or 4-byte instruction encoding, hex", HINT_INSN),
+    ScanType("arm64", "ARM (x64)", "4-byte instruction encoding, hex", HINT_INSN),
+)
+
+private val sequenceKeys = setOf("utf8", "utf16", "hex", "arm32", "thumb", "arm64", "textall")
+private val hexBytePattern = Regex("([0-9A-Fa-f]{2}|\\?\\?)+")
+private const val MAX_SEQUENCE_BYTES = 256
+
+private fun toHex(b: ByteArray) = b.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+
+private fun textHex(raw: String, cs: java.nio.charset.Charset): String? {
+    val b = raw.toByteArray(cs)
+    return if (b.isEmpty() || b.size > MAX_SEQUENCE_BYTES) null else toHex(b)
+}
+
+/** Scanner argument for [key] built from what the person typed, or null when it does not fit that type. */
+private fun encodeArg(key: String, raw: String, allowWildcards: Boolean): String? = when (key) {
+    "utf8" -> textHex(raw, Charsets.UTF_8)
+    "utf16" -> textHex(raw, Charsets.UTF_16LE)
+    "hex", "arm32", "thumb", "arm64" -> {
+        val s = raw.filter { !it.isWhitespace() && it != ',' }
+        if (s.isEmpty() || !hexBytePattern.matches(s) || (!allowWildcards && '?' in s)) null else s.uppercase()
+    }
+    else -> raw.trim().let { if (it.isEmpty() || it.any { c -> c.isWhitespace() }) null else it }
+}
+
+private fun scanCommand(key: String, raw: String): String? {
+    if (key == "textall") {
+        val u8 = textHex(raw, Charsets.UTF_8) ?: return null
+        val u16 = textHex(raw, Charsets.UTF_16LE) ?: return null
+        return "SCAN textall $u8 $u16"
+    }
+    return encodeArg(key, raw, allowWildcards = key == "hex")?.let { "SCAN $key $it" }
+}
+
+private fun inputProblem(key: String) = when (key) {
+    "utf8", "utf16", "textall" -> "Enter text (up to $MAX_SEQUENCE_BYTES bytes encoded)"
+    "hex" -> "Enter hex bytes, e.g. 48 65 ?? 6C"
+    "arm32", "arm64" -> "Enter exactly 4 bytes in hex"
+    "thumb" -> "Enter 2 or 4 bytes in hex"
+    else -> "Enter a value (no spaces)"
+}
 
 class OverlayService : Service() {
     private lateinit var wm: WindowManager
@@ -39,9 +105,9 @@ class OverlayService : Service() {
     private lateinit var tvPage: TextView
     private lateinit var results: LinearLayout
 
-    private val types = listOf("i32", "i64", "f32", "f64")
     private val modes = listOf("eq", "changed", "unchanged", "inc", "dec")
-    private var typeIdx = 0
+    private var typeIdx = scanTypes.indexOfFirst { it.key == "i32" }
+    private var typeDialog: View? = null
     private var modeIdx = 0
     private var scannedType: String? = null
     private var hitCount = 0
@@ -63,6 +129,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        closeTypePicker()
         panel?.let { runCatching { wm.removeView(it) } }
         panel = null
         scanner.stop()
@@ -194,13 +261,19 @@ class OverlayService : Service() {
         // scan controls
         etValue = edit("value to search")
         body.addView(etValue)
-        val bType = btn("type: ${types[0]}") { b -> typeIdx = (typeIdx + 1) % types.size; b.text = "type: ${types[typeIdx]}" }
+        val bType = btn("type: ${scanTypes[typeIdx].label}") { b ->
+            showTypePicker {
+                b.text = "type: ${scanTypes[typeIdx].label}"
+                etValue.hint = scanTypes[typeIdx].hint
+            }
+        }
+        etValue.hint = scanTypes[typeIdx].hint
         val bNew = btn("New scan") {
-            val t = types[typeIdx]
-            val v = etValue.text.toString().trim()
-            if (v.isEmpty()) { status("Enter a value"); return@btn }
+            val t = scanTypes[typeIdx].key
+            val cmd = scanCommand(t, etValue.text.toString())
+            if (cmd == null) { status(inputProblem(t)); return@btn }
             status("Scanning…")
-            run("SCAN $t $v") { r ->
+            run(cmd) { r ->
                 val last = r.last()
                 if (!last.startsWith("OK")) { status(last); return@run }
                 scannedType = t; pageOffset = 0
@@ -213,12 +286,18 @@ class OverlayService : Service() {
 
         val bMode = btn("mode: ${modes[0]}") { b -> modeIdx = (modeIdx + 1) % modes.size; b.text = "mode: ${modes[modeIdx]}" }
         val bNext = btn("Next scan") {
-            if (scannedType == null) { status("Run a New scan first"); return@btn }
+            val t = scannedType
+            if (t == null) { status("Run a New scan first"); return@btn }
             val m = modes[modeIdx]
-            val v = etValue.text.toString().trim()
-            if (m == "eq" && v.isEmpty()) { status("Enter a value for eq"); return@btn }
+            // Byte sequences re-check the original pattern on eq, so they need no value.
+            val cmd = when {
+                m != "eq" -> "NEXT $m"
+                t in sequenceKeys -> "NEXT eq"
+                else -> encodeArg(t, etValue.text.toString(), allowWildcards = false)?.let { "NEXT eq $it" }
+            }
+            if (cmd == null) { status("Enter a value for eq"); return@btn }
             status("Filtering…")
-            run(if (m == "eq") "NEXT eq $v" else "NEXT $m") { r ->
+            run(cmd) { r ->
                 val last = r.last()
                 if (!last.startsWith("OK")) { status(last); return@run }
                 hitCount = last.split(" ")[1].toIntOrNull() ?: 0
@@ -267,26 +346,35 @@ class OverlayService : Service() {
     }
 
     private fun refresh() {
-        val t = scannedType ?: return
+        if (scannedType == null) return
         run("LIST $pageOffset $pageSize") { r ->
             results.removeAllViews()
             for (l in r) {
                 if (!l.startsWith("H ")) continue
-                val p = l.split(" ")
-                if (p.size < 4) continue
-                val addr = p[1]; val value = p[2]; val frozen = p[3] == "F"
+                // H <addr> <kind> <F|U> <value>; the value is the rest of the line
+                val p = l.split(" ", limit = 5)
+                if (p.size < 5) continue
+                val addr = p[1]; val kind = p[2]; val frozen = p[3] == "F"; val value = p[4]
                 val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                line.addView(text("$addr = $value" + if (frozen) " [F]" else ""),
+                line.addView(text("$addr $kind = $value" + if (frozen) " [F]" else ""),
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                // Set and Freeze encode the Set field for this hit's own kind (matters for Auto and the two-encoding text scan).
+                fun setArg(): String? {
+                    val a = encodeArg(kind, etSet.text.toString(), allowWildcards = false)
+                    if (a == null) status("The Set value does not fit type $kind")
+                    return a
+                }
                 line.addView(btn("Set") {
-                    val v = etSet.text.toString().trim()
-                    if (v.isEmpty()) { status("Enter a value in the Set field"); return@btn }
-                    run("WRITE $addr $t $v") { w -> status(w.last()); refresh() }
+                    val a = setArg() ?: return@btn
+                    run("WRITE $addr $kind $a") { w -> status(w.last()); refresh() }
                 })
                 line.addView(btn(if (frozen) "Unfrz" else "Frz") {
-                    val v = etSet.text.toString().trim()
-                    if (!frozen && v.isEmpty()) { status("Enter a value in the Set field"); return@btn }
-                    run(if (frozen) "UNFREEZE $addr" else "FREEZE $addr $t $v") { w -> status(w.last()); refresh() }
+                    if (frozen) {
+                        run("UNFREEZE $addr") { w -> status(w.last()); refresh() }
+                    } else {
+                        val a = setArg() ?: return@btn
+                        run("FREEZE $addr $kind $a") { w -> status(w.last()); refresh() }
+                    }
                 })
                 results.addView(line)
             }
@@ -295,5 +383,57 @@ class OverlayService : Service() {
             val last = r.last()
             if (last.startsWith("ERR")) status(last)
         }
+    }
+
+    // ---- value type picker: a centered list over a dimmed full-screen overlay ----
+    private fun showTypePicker(onPicked: () -> Unit) {
+        if (typeDialog != null) return
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scanTypes.forEachIndexed { i, t ->
+            val selected = i == typeIdx
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                if (selected) setBackgroundColor(0xFF3A3A3A.toInt())
+                setOnClickListener { typeIdx = i; closeTypePicker(); onPicked() }
+            }
+            row.addView(text("${if (selected) "●" else "○"}  ${t.label}").apply {
+                textSize = 14f
+                setTextColor(if (selected) 0xFFFFFFFF.toInt() else 0xFFDDDDDD.toInt())
+            })
+            row.addView(text(t.range).apply {
+                setTextColor(0xFF9A9A9A.toInt())
+                setPadding(dp(22), 0, 0, 0)
+            })
+            list.addView(row)
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF2A2A2A.toInt())
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            isClickable = true  // taps on the card must not reach the dimmed background
+        }
+        card.addView(text("Value type").apply { textSize = 14f })
+        card.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        card.addView(btn("Cancel") { closeTypePicker() })
+        val dim = FrameLayout(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            setOnClickListener { closeTypePicker() }
+        }
+        val cardHeight = (resources.displayMetrics.heightPixels * 0.8f).toInt()
+        dim.addView(card, FrameLayout.LayoutParams(dp(300), cardHeight, Gravity.CENTER))
+        val dlp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        wm.addView(dim, dlp)
+        typeDialog = dim
+    }
+
+    private fun closeTypePicker() {
+        typeDialog?.let { runCatching { wm.removeView(it) } }
+        typeDialog = null
     }
 }
