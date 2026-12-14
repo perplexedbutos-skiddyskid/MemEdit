@@ -16,11 +16,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
-import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -35,7 +30,7 @@ import android.widget.TextView
 import java.util.concurrent.Executors
 
 /** One entry of the value-type picker. [key] is the token the native scanner understands. */
-private class ScanType(val key: String, val label: String, val range: String, val hint: String, val color: Int)
+private class ScanType(val key: String, val label: String, val range: String, val hint: String, val color: Int, val code: String)
 
 private const val HINT_NUMBER = "number to search"
 private const val HINT_TEXT = "text to search"
@@ -43,49 +38,44 @@ private const val HINT_HEX = "hex bytes, ?? = any byte, e.g. 48 65 ?? 6C"
 private const val HINT_INSN = "instruction bytes in memory order, hex"
 
 private val scanTypes = listOf(
-    ScanType("auto", "Auto", "every number type that fits the value (slow)", HINT_NUMBER, 0xFFCFD8DC.toInt()),
-    ScanType("i32", "Dword", "-2,147,483,648 to 4,294,967,295", HINT_NUMBER, 0xFF4FC3F7.toInt()),
-    ScanType("f32", "Float", "32-bit float", HINT_NUMBER, 0xFFFF8A65.toInt()),
-    ScanType("f64", "Double", "64-bit float", HINT_NUMBER, 0xFFFFD54F.toInt()),
-    ScanType("i16", "Word", "-32,768 to 65,535", HINT_NUMBER, 0xFF81C784.toInt()),
-    ScanType("i8", "Byte", "-128 to 255", HINT_NUMBER, 0xFFF48FB1.toInt()),
-    ScanType("i64", "Qword", "64-bit integer", HINT_NUMBER, 0xFF82A8FF.toInt()),
-    ScanType("xor", "Xor", "two adjacent dwords, value = first xor second", HINT_NUMBER, 0xFFB39DDB.toInt()),
-    ScanType("utf8", "Text UTF-8", "text as UTF-8 bytes", HINT_TEXT, 0xFFFFB74D.toInt()),
-    ScanType("utf16", "Text UTF-16LE", "text as UTF-16LE bytes", HINT_TEXT, 0xFFDCE775.toInt()),
-    ScanType("hex", "HEX", "raw bytes, ?? matches any byte", HINT_HEX, 0xFFE0E0E0.toInt()),
-    ScanType("textall", "Text UTF-8 + UTF-16LE", "the text in both encodings in one scan", HINT_TEXT, 0xFFBCAAA4.toInt()),
-    ScanType("arm32", "ARM (x32)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF4DD0E1.toInt()),
-    ScanType("thumb", "Thumb", "2 or 4-byte instruction encoding, hex", HINT_INSN, 0xFF26A69A.toInt()),
-    ScanType("arm64", "ARM (x64)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF80DEEA.toInt()),
+    ScanType("auto", "Auto", "every number type that fits the value (slow)", HINT_NUMBER, 0xFFCFD8DC.toInt(), "any"),
+    ScanType("i32", "Dword", "-2,147,483,648 to 4,294,967,295", HINT_NUMBER, 0xFF4FC3F7.toInt(), "i32"),
+    ScanType("f32", "Float", "32-bit float", HINT_NUMBER, 0xFFFF8A65.toInt(), "f32"),
+    ScanType("f64", "Double", "64-bit float", HINT_NUMBER, 0xFFFFD54F.toInt(), "f64"),
+    ScanType("i16", "Word", "-32,768 to 65,535", HINT_NUMBER, 0xFF81C784.toInt(), "i16"),
+    ScanType("i8", "Byte", "-128 to 255", HINT_NUMBER, 0xFFF48FB1.toInt(), "i8"),
+    ScanType("i64", "Qword", "64-bit integer", HINT_NUMBER, 0xFF82A8FF.toInt(), "i64"),
+    ScanType("xor", "Xor", "two adjacent dwords, value = first xor second", HINT_NUMBER, 0xFFB39DDB.toInt(), "xor"),
+    ScanType("utf8", "Text UTF-8", "text as UTF-8 bytes", HINT_TEXT, 0xFFFFB74D.toInt(), "u8"),
+    ScanType("utf16", "Text UTF-16LE", "text as UTF-16LE bytes", HINT_TEXT, 0xFFDCE775.toInt(), "u16"),
+    ScanType("hex", "HEX", "raw bytes, ?? matches any byte", HINT_HEX, 0xFFE0E0E0.toInt(), "hex"),
+    ScanType("textall", "Text UTF-8 + UTF-16LE", "the text in both encodings in one scan", HINT_TEXT, 0xFFBCAAA4.toInt(), "txt"),
+    ScanType("arm32", "ARM (x32)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF4DD0E1.toInt(), "a32"),
+    ScanType("thumb", "Thumb", "2 or 4-byte instruction encoding, hex", HINT_INSN, 0xFF26A69A.toInt(), "thm"),
+    ScanType("arm64", "ARM (x64)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF80DEEA.toInt(), "a64"),
 )
 
-// Panel palette. Value types are colour coded: numbers use distinct hues, text is warm, instructions are teal.
-private val COLOR_BTN = 0xFF3C3C3C.toInt()
-private val COLOR_ACCENT = 0xFF2F6DA3.toInt()
-private val COLOR_CLOSE = 0xFF8A3B3B.toInt()
-private val COLOR_FIELD = 0xFF151515.toInt()
-private val COLOR_DIVIDER = 0xFF262626.toInt()
-private val COLOR_MUTED = 0xFF9A9A9A.toInt()
-private val COLOR_ERR = 0xFFFF8A80.toInt()
-private val COLOR_OK = 0xFF81C784.toInt()
-private val COLOR_FROZEN = 0xFF80D8FF.toInt()
-private val COLOR_FROZEN_BTN = 0xFF2C5A73.toInt()
-private val COLOR_WHITE = 0xFFFFFFFF.toInt()
+// Panel palette: an indigo ink with no accent colour of its own, so colour is left to mean one thing, the value type.
+private val COLOR_INK = 0xF21B1A2F.toInt()
+private val COLOR_WELL = 0xFF121122.toInt()
+private val COLOR_RAISED = 0xFF2A2848.toInt()
+private val COLOR_LINE = 0xFF3A3860.toInt()
+private val COLOR_TEXT = 0xFFECEAFB.toInt()
+private val COLOR_MUTED = 0xFF8C89B4.toInt()
+private val COLOR_ERR = 0xFFFF7A8A.toInt()
+
+private val FONT_MEDIUM: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+
+private const val MATCH = -1  // ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP = -2   // ViewGroup.LayoutParams.WRAP_CONTENT
+
+private enum class BtnStyle { PRIMARY, SECONDARY, ACTIVE }
+
+/** Types that get a one-tap cell in the strip; every other type is reached through the picker. */
+private val stripKeys = listOf("auto", "i32", "f32", "f64", "i16", "i8", "i64", "xor")
 
 private fun kindColor(key: String) = scanTypes.firstOrNull { it.key == key }?.color ?: COLOR_MUTED
-private fun kindLabel(key: String) = scanTypes.firstOrNull { it.key == key }?.label ?: key
-
-/** Appends [text] in [color]; returns the builder so calls chain. */
-private fun SpannableStringBuilder.part(text: String, color: Int, bold: Boolean = false, mono: Boolean = false): SpannableStringBuilder {
-    if (text.isEmpty()) return this
-    val start = length
-    append(text)
-    setSpan(ForegroundColorSpan(color), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    if (bold) setSpan(StyleSpan(Typeface.BOLD), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    if (mono) setSpan(TypefaceSpan("monospace"), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-    return this
-}
+private fun kindCode(key: String) = scanTypes.firstOrNull { it.key == key }?.code ?: key
 
 private val sequenceKeys = setOf("utf8", "utf16", "hex", "arm32", "thumb", "arm64", "textall")
 private val hexBytePattern = Regex("([0-9A-Fa-f]{2}|\\?\\?)+")
@@ -140,6 +130,10 @@ class OverlayService : Service() {
     private lateinit var tvStatus: TextView
     private lateinit var tvPage: TextView
     private lateinit var results: LinearLayout
+    private lateinit var tvTarget: TextView
+    private lateinit var dotTarget: View
+    private lateinit var moreTile: TextView
+    private val typeTiles = ArrayList<TextView>()
 
     private val modes = listOf("eq", "changed", "unchanged", "inc", "dec")
     private var typeIdx = scanTypes.indexOfFirst { it.key == "i32" }
@@ -209,80 +203,188 @@ class OverlayService : Service() {
         cornerRadius = dp(radiusDp).toFloat()
     }
 
-    private fun btn(text: CharSequence, fill: Int = COLOR_BTN, onClick: (Button) -> Unit) = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        textSize = 12f
-        minHeight = 0
-        minimumHeight = 0
-        minWidth = 0
-        minimumWidth = 0
-        setTextColor(COLOR_WHITE)
-        background = RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), rounded(fill, 6), rounded(COLOR_WHITE, 6))
-        setPadding(dp(10), dp(8), dp(10), dp(8))
-        setOnClickListener { releaseFocus(); onClick(this) }
+    private fun outlined(fill: Int, stroke: Int, radiusDp: Int) = rounded(fill, radiusDp).apply { setStroke(dp(1), stroke) }
+
+    private fun tint(color: Int, alpha: Int) = (color and 0x00FFFFFF) or (alpha shl 24)
+
+    private fun params(w: Int, h: Int, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
+
+    private fun topGap(dpv: Int = 8) = params(MATCH, WRAP).apply { topMargin = dp(dpv) }
+
+    /** Interface text: the system sans. */
+    private fun label(s: CharSequence, sizeSp: Float = 12f, color: Int = COLOR_TEXT, medium: Boolean = false) = TextView(this).apply {
+        text = s
+        textSize = sizeSp
+        setTextColor(color)
+        if (medium) typeface = FONT_MEDIUM
     }
 
-    private fun edit(hint: String) = EditText(this).apply {
+    /** Memory data (addresses, values): monospace. */
+    private fun mono(s: CharSequence, sizeSp: Float = 12f, color: Int = COLOR_TEXT) = TextView(this).apply {
+        text = s
+        textSize = sizeSp
+        setTextColor(color)
+        typeface = Typeface.MONOSPACE
+    }
+
+    private fun btn(text: CharSequence, style: BtnStyle = BtnStyle.SECONDARY, radiusDp: Int = 20, onClick: (Button) -> Unit) =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            textSize = 13f
+            typeface = FONT_MEDIUM
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            val (fill, stroke, ink) = when (style) {
+                BtnStyle.PRIMARY -> Triple(COLOR_TEXT, COLOR_TEXT, COLOR_WELL)
+                BtnStyle.SECONDARY -> Triple(COLOR_RAISED, COLOR_LINE, COLOR_TEXT)
+                BtnStyle.ACTIVE -> Triple(tint(COLOR_TEXT, 0x22), COLOR_TEXT, COLOR_TEXT)
+            }
+            setTextColor(ink)
+            background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), outlined(fill, stroke, radiusDp), rounded(COLOR_TEXT, radiusDp))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setOnClickListener { releaseFocus(); onClick(this) }
+        }
+
+    private fun smallBtn(text: CharSequence, style: BtnStyle = BtnStyle.SECONDARY, onClick: (Button) -> Unit) =
+        btn(text, style, 12, onClick).apply {
+            textSize = 11f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+
+    /** Round button for the header and the pager; the caller sizes it (34dp circle: radius 17, 30dp: radius 15). */
+    private fun iconBtn(glyph: String, radiusDp: Int = 17, onClick: () -> Unit) =
+        btn(glyph, BtnStyle.SECONDARY, radiusDp) { onClick() }.apply {
+            textSize = 14f
+            setPadding(0, 0, 0, 0)
+        }
+
+    private fun edit(hint: String, monoFont: Boolean = false) = EditText(this).apply {
         this.hint = hint
-        setHintTextColor(0xFF777777.toInt())
-        setTextColor(COLOR_WHITE)
-        textSize = 13f
+        setHintTextColor(COLOR_MUTED)
+        setTextColor(COLOR_TEXT)
+        textSize = 14f
+        if (monoFont) typeface = Typeface.MONOSPACE
         isSingleLine = true
-        background = rounded(COLOR_FIELD, 6)
-        setPadding(dp(10), dp(8), dp(10), dp(8))
+        background = outlined(COLOR_WELL, COLOR_LINE, 12)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
         setOnTouchListener { _, ev ->
             if (ev.action == MotionEvent.ACTION_DOWN) acquireFocus()
             false
         }
     }
 
-    private fun text(s: String) = TextView(this).apply {
-        text = s
-        textSize = 12f
-        setTextColor(0xFFDDDDDD.toInt())
-    }
-
-    private fun gap() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        .apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
-
-    private fun smallGap() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        .apply { setMargins(dp(3), 0, 0, 0) }
-
-    private fun row(vararg views: View) = LinearLayout(this).apply {
+    private fun fieldRow(field: View, action: View) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        views.forEach { v ->
-            addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+        addView(field, params(0, WRAP, 1f))
+        addView(action, params(WRAP, WRAP).apply { leftMargin = dp(8) })
+    }
+
+    private fun hrow(vararg views: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        views.forEachIndexed { i, v -> addView(v, params(0, WRAP, 1f).apply { if (i > 0) leftMargin = dp(8) }) }
+    }
+
+    // ---- type cells: the type's short code on its colour, filled when selected ----
+    private fun paintCell(cell: TextView, code: String, color: Int, filled: Boolean) {
+        cell.text = code
+        cell.setTextColor(if (filled) COLOR_WELL else color)
+        cell.background = if (filled) rounded(color, 7) else outlined(tint(color, 0x24), tint(color, 0x55), 7)
+    }
+
+    private fun cell(code: String, color: Int, filled: Boolean, textSp: Float = 11f) = TextView(this).apply {
+        gravity = Gravity.CENTER
+        textSize = textSp
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        paintCell(this, code, color, filled)
+    }
+
+    private fun selectType(i: Int) {
+        typeIdx = i
+        val t = scanTypes[i]
+        stripKeys.forEachIndexed { n, key ->
+            val st = scanTypes.first { it.key == key }
+            paintCell(typeTiles[n], st.code, st.color, st.key == t.key)
         }
+        if (t.key in stripKeys) {
+            moreTile.text = "···"
+            moreTile.setTextColor(COLOR_MUTED)
+            moreTile.background = outlined(COLOR_RAISED, COLOR_LINE, 7)
+        } else {
+            paintCell(moreTile, t.code, t.color, true)
+        }
+        etValue.hint = t.hint
+        etValue.setTextColor(t.color)  // what you type takes the colour of the type it will be searched as
+    }
+
+    private fun logoMark(): View {
+        fun dot(color: Int) = View(this).apply { background = rounded(color, 2) }
+        fun dotRow(a: Int, b: Int) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(dot(a), params(dp(8), dp(8)).apply { rightMargin = dp(3) })
+            addView(dot(b), params(dp(8), dp(8)))
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(dotRow(kindColor("i32"), kindColor("f32")), params(WRAP, WRAP).apply { bottomMargin = dp(3) })
+            addView(dotRow(kindColor("f64"), kindColor("i16")), params(WRAP, WRAP))
+        }
+    }
+
+    private fun setTarget(name: String?) {
+        tvTarget.text = name ?: "not attached"
+        tvTarget.setTextColor(if (name != null) COLOR_TEXT else COLOR_MUTED)
+        dotTarget.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            if (name != null) setColor(COLOR_TEXT) else { setColor(0); setStroke(dp(1), COLOR_MUTED) }
+        }
+    }
+
+    private fun segmented(labels: List<String>, initial: Int, onSelect: (Int) -> Unit): LinearLayout {
+        val track = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(COLOR_WELL, 12)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val cells = ArrayList<TextView>()
+        fun paint(sel: Int) {
+            cells.forEachIndexed { i, c ->
+                c.setTextColor(if (i == sel) COLOR_TEXT else COLOR_MUTED)
+                c.background = if (i == sel) outlined(COLOR_RAISED, COLOR_LINE, 9) else null
+            }
+        }
+        labels.forEachIndexed { i, l ->
+            val c = label(l, 12f, COLOR_MUTED, medium = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+                setOnClickListener { releaseFocus(); paint(i); onSelect(i) }
+            }
+            cells.add(c)
+            track.addView(c, params(0, WRAP, 1f))
+        }
+        paint(initial)
+        return track
     }
 
     private fun status(s: String) {
         tvStatus.text = s
-        tvStatus.setTextColor(
-            when {
-                s.contains("ERR") -> COLOR_ERR
-                s == "Root scanner ready" -> COLOR_OK
-                else -> COLOR_MUTED
-            }
-        )
+        tvStatus.setTextColor(if (s.contains("ERR")) COLOR_ERR else COLOR_MUTED)
+        if (s.contains("(detached)")) setTarget(null)  // the scanner dropped the target because it exited
     }
 
     private fun showEmpty(msg: String) {
         results.removeAllViews()
         results.addView(
-            text(msg).apply {
-                setTextColor(COLOR_MUTED)
+            label(msg, 12f, COLOR_MUTED).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(28), dp(8), dp(28))
+                setPadding(dp(12), dp(36), dp(12), dp(36))
             },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            params(MATCH, WRAP),
         )
-    }
-
-    private fun typeButtonText(): CharSequence {
-        val t = scanTypes[typeIdx]
-        return SpannableStringBuilder().part("type  ", COLOR_MUTED).part("● ", t.color).part(t.label, t.color, bold = true)
     }
 
     private fun run(cmd: String, done: (List<String>) -> Unit) {
@@ -292,27 +394,42 @@ class OverlayService : Service() {
     private fun buildPanel() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(0xF2202020.toInt(), 12).apply { setStroke(dp(1), 0xFF3A3A3A.toInt()) }
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = outlined(COLOR_INK, COLOR_LINE, 22)
+            setPadding(dp(14), dp(12), dp(14), dp(14))
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // header: drag handle, collapse, close
-        val title = text("").apply {
-            textSize = 13f
+        // header: the cell mark and name are the drag handle; the line under the name shows the attached game
+        dotTarget = View(this)
+        tvTarget = label("", 11f, COLOR_MUTED)
+        val targetLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-            this.text = SpannableStringBuilder().part("MemEdit", COLOR_WHITE, bold = true).part("   drag to move", COLOR_MUTED)
+            addView(dotTarget, params(dp(7), dp(7)).apply { rightMargin = dp(6) })
+            addView(tvTarget)
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label("MemEdit", 17f, COLOR_TEXT, medium = true))
+            addView(targetLine, params(WRAP, WRAP).apply { topMargin = dp(1) })
+        }
+        val handle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(4), dp(4), dp(4))
+            addView(logoMark(), params(WRAP, WRAP).apply { rightMargin = dp(12) })
+            addView(titleCol)
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(btn("–") { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE }, smallGap())
-            addView(btn("X", fill = COLOR_CLOSE) { stopSelf() }, smallGap())
+            addView(handle, params(0, WRAP, 1f))
+            addView(iconBtn("–") { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE },
+                params(dp(34), dp(34)).apply { rightMargin = dp(6) })
+            addView(iconBtn("×") { stopSelf() }, params(dp(34), dp(34)))
         }
         var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f
-        title.setOnTouchListener { _, ev ->
+        handle.setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> { startX = lp.x; startY = lp.y; touchX = ev.rawX; touchY = ev.rawY }
                 MotionEvent.ACTION_MOVE -> {
@@ -324,37 +441,50 @@ class OverlayService : Service() {
             true
         }
         root.addView(header)
+        setTarget(null)
 
-        // attach
+        // target
         etPkg = edit("package name, e.g. com.company.game")
-        body.addView(etPkg, gap())
-        body.addView(btn("Attach") {
+        val bAttach = btn("Attach") {
             val pkg = etPkg.text.toString().trim()
             if (!Regex("[A-Za-z0-9._]+").matches(pkg)) { status("Enter a valid package name"); return@btn }
             status("Looking for $pkg…")
             run("FIND $pkg") { r ->
                 val last = r.last()
                 if (!last.startsWith("OK")) { status(last); return@run }
-                run("ATTACH ${last.split(" ")[1]}") { a ->
+                val pid = last.split(" ")[1]
+                run("ATTACH $pid") { a ->
                     scannedType = null; hitCount = 0; pageOffset = 0
                     tvPage.text = "0-0 / 0"
-                    showEmpty(if (a.last().startsWith("OK")) "Attached. Run a New scan." else "Not attached.")
+                    val ok = a.last().startsWith("OK")
+                    setTarget(if (ok) "$pkg  pid $pid" else null)
+                    showEmpty(if (ok) "Attached. Run a New scan." else "Not attached.")
                     status(a.last())
                 }
             }
-        }, gap())
-
-        // scan controls
-        etValue = edit("value to search")
-        body.addView(etValue, gap())
-        val bType = btn(typeButtonText()) { b ->
-            showTypePicker {
-                b.text = typeButtonText()
-                etValue.hint = scanTypes[typeIdx].hint
-            }
         }
-        etValue.hint = scanTypes[typeIdx].hint
-        val bNew = btn("New scan", fill = COLOR_ACCENT) {
+        body.addView(fieldRow(etPkg, bAttach), topGap(10))
+
+        // type strip: one tap per common type, the last cell opens the full picker
+        val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        typeTiles.clear()
+        stripKeys.forEach { key ->
+            val st = scanTypes.first { it.key == key }
+            val tile = cell(st.code, st.color, false).apply {
+                setOnClickListener { releaseFocus(); selectType(scanTypes.indexOfFirst { it.key == key }) }
+            }
+            typeTiles.add(tile)
+            strip.addView(tile, params(0, dp(38), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        }
+        moreTile = cell("···", COLOR_MUTED, false).apply { setOnClickListener { releaseFocus(); showTypePicker() } }
+        strip.addView(moreTile, params(0, dp(38), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        body.addView(strip, topGap(12))
+
+        // scan
+        etValue = edit("", monoFont = true)
+        body.addView(etValue, topGap())
+        body.addView(segmented(listOf("equals", "changed", "same", "up", "down"), modeIdx) { modeIdx = it }, topGap())
+        val bNew = btn("New scan", BtnStyle.PRIMARY) {
             val t = scanTypes[typeIdx].key
             val cmd = scanCommand(t, etValue.text.toString())
             if (cmd == null) { status(inputProblem(t)); return@btn }
@@ -368,10 +498,7 @@ class OverlayService : Service() {
                 refresh()
             }
         }
-        body.addView(row(bType, bNew))
-
-        val bMode = btn("mode: ${modes[0]}") { b -> modeIdx = (modeIdx + 1) % modes.size; b.text = "mode: ${modes[modeIdx]}" }
-        val bNext = btn("Next scan", fill = COLOR_ACCENT) {
+        val bNext = btn("Next scan") {
             val t = scannedType
             if (t == null) { status("Run a New scan first"); return@btn }
             val m = modes[modeIdx]
@@ -392,44 +519,46 @@ class OverlayService : Service() {
                 refresh()
             }
         }
-        body.addView(row(bMode, bNext))
+        body.addView(hrow(bNew, bNext), topGap())
+        tvStatus = label("", 12f, COLOR_MUTED).apply { setPadding(dp(4), 0, dp(4), 0) }
+        body.addView(tvStatus, topGap(10))
 
-        tvStatus = text("Starting scanner…").apply {
-            setTextColor(COLOR_MUTED)
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+        // results, with the pager on the line above
+        tvPage = mono("0-0 / 0", 11f, COLOR_MUTED)
+        val pager = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, 0, 0)
+            addView(tvPage, params(0, WRAP, 1f))
+            addView(iconBtn("‹", 15) { pageOffset = maxOf(0, pageOffset - pageSize); refresh() },
+                params(dp(30), dp(30)).apply { leftMargin = dp(6) })
+            addView(iconBtn("›", 15) { if (pageOffset + pageSize < hitCount) pageOffset += pageSize; refresh() },
+                params(dp(30), dp(30)).apply { leftMargin = dp(6) })
+            addView(iconBtn("↻", 15) { refresh() }, params(dp(30), dp(30)).apply { leftMargin = dp(6) })
         }
-        body.addView(tvStatus, gap())
-
-        // results
+        body.addView(pager, topGap(6))
         results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         showEmpty("Attach to a game, then run a New scan.")
         body.addView(
             ScrollView(this).apply {
-                background = rounded(COLOR_FIELD, 8)
+                background = outlined(COLOR_WELL, COLOR_LINE, 16)
                 addView(results)
             },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(210)).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) },
+            params(MATCH, dp(210)).apply { topMargin = dp(6) },
         )
 
-        tvPage = text("0-0 / 0").apply { gravity = Gravity.CENTER }
-        body.addView(row(
-            btn("◀") { pageOffset = maxOf(0, pageOffset - pageSize); refresh() },
-            tvPage,
-            btn("▶") { if (pageOffset + pageSize < hitCount) pageOffset += pageSize; refresh() },
-            btn("Refresh") { refresh() },
-        ))
-
-        etSet = edit("value for Set / Freeze")
-        body.addView(etSet, gap())
-        body.addView(btn("Unfreeze all") {
+        // write
+        etSet = edit("value for Set / Freeze", monoFont = true)
+        body.addView(fieldRow(etSet, btn("Unfreeze all") {
             run("UNFREEZEALL") { status(it.last()); refresh() }
-        }, gap())
+        }), topGap(10))
 
-        root.addView(body, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        root.addView(body, params(MATCH, WRAP).apply { topMargin = dp(6) })
         panel = root
+        selectType(typeIdx)
 
         lp = WindowManager.LayoutParams(
-            dp(330), WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(340), WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
@@ -439,6 +568,7 @@ class OverlayService : Service() {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
         }
         wm.addView(root, lp)
+        status("Starting scanner…")
     }
 
     private fun refresh() {
@@ -454,54 +584,51 @@ class OverlayService : Service() {
                 val addr = p[1]; val kind = p[2]; val frozen = p[3] == "F"; val value = p[4]
                 val color = kindColor(kind)
                 if (rows > 0) {
+                    // divider inset past the cell, so the cells read as one column
                     results.addView(
-                        View(this).apply { setBackgroundColor(COLOR_DIVIDER) },
-                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)),
+                        View(this).apply { setBackgroundColor(COLOR_LINE) },
+                        params(MATCH, dp(1)).apply { leftMargin = dp(58) },
                     )
                 }
                 rows++
-                // first line: address and type tag, second line: the value, both coloured by type
-                val info = text("").apply {
-                    textSize = 11f
-                    this.text = SpannableStringBuilder()
-                        .part(addr, COLOR_MUTED, mono = true)
-                        .part("  ${kindLabel(kind)}", color, bold = true)
-                        .part(if (frozen) "  frozen" else "", COLOR_FROZEN)
+                val tile = cell(kindCode(kind), color, false, 11f).apply {
+                    if (frozen) background = outlined(tint(color, 0x24), COLOR_TEXT, 7)
                 }
-                val valueView = text(value).apply {
-                    textSize = 14f
-                    setTextColor(color)
-                    typeface = Typeface.MONOSPACE
+                val meta = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(mono(addr, 10f, COLOR_MUTED))
+                    if (frozen) addView(label("frozen", 10f, COLOR_TEXT, medium = true), params(WRAP, WRAP).apply { leftMargin = dp(8) })
                 }
-                val left = LinearLayout(this).apply {
+                val texts = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(info)
-                    addView(valueView)
+                    addView(mono(value, 15f, color))
+                    addView(meta, params(WRAP, WRAP).apply { topMargin = dp(1) })
                 }
                 val line = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(6), dp(5), dp(4), dp(5))
+                    setPadding(dp(10), dp(8), dp(8), dp(8))
                 }
-                line.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                line.addView(tile, params(dp(38), dp(38)).apply { rightMargin = dp(10) })
+                line.addView(texts, params(0, WRAP, 1f))
                 // Set and Freeze encode the Set field for this hit's own kind (matters for Auto and the two-encoding text scan).
                 fun setArg(): String? {
                     val a = encodeArg(kind, etSet.text.toString(), allowWildcards = false)
                     if (a == null) status("The Set value does not fit type $kind")
                     return a
                 }
-                line.addView(btn("Set") {
-                    val a = setArg() ?: return@btn
+                line.addView(smallBtn("Set") {
+                    val a = setArg() ?: return@smallBtn
                     run("WRITE $addr $kind $a") { w -> status(w.last()); refresh() }
-                }, smallGap())
-                line.addView(btn(if (frozen) "Unfrz" else "Frz", fill = if (frozen) COLOR_FROZEN_BTN else COLOR_BTN) {
+                }, params(WRAP, WRAP).apply { leftMargin = dp(6) })
+                line.addView(smallBtn(if (frozen) "Unfreeze" else "Freeze", if (frozen) BtnStyle.ACTIVE else BtnStyle.SECONDARY) {
                     if (frozen) {
                         run("UNFREEZE $addr") { w -> status(w.last()); refresh() }
                     } else {
-                        val a = setArg() ?: return@btn
+                        val a = setArg() ?: return@smallBtn
                         run("FREEZE $addr $kind $a") { w -> status(w.last()); refresh() }
                     }
-                }, smallGap())
+                }, params(WRAP, WRAP).apply { leftMargin = dp(6) })
                 results.addView(line)
             }
             if (rows == 0) showEmpty(if (hitCount == 0) "No matches." else "Nothing on this page.")
@@ -512,57 +639,58 @@ class OverlayService : Service() {
         }
     }
 
-    // ---- value type picker: a centered card over a dimmed full-screen overlay, rows coloured by type ----
-    private fun showTypePicker(onPicked: () -> Unit) {
+    // ---- full type picker: grouped list over a dimmed full-screen overlay; each row carries its type cell ----
+    private fun groupOf(key: String) = when (key) {
+        "utf8", "utf16", "hex", "textall" -> "Text and bytes"
+        "arm32", "thumb", "arm64" -> "Instructions"
+        else -> "Numbers"
+    }
+
+    private fun showTypePicker() {
         if (typeDialog != null) return
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var lastGroup = ""
         scanTypes.forEachIndexed { i, t ->
+            val group = groupOf(t.key)
+            if (group != lastGroup) {
+                lastGroup = group
+                list.addView(
+                    label(group, 11f, COLOR_MUTED, medium = true),
+                    params(MATCH, WRAP).apply { setMargins(dp(6), dp(if (i == 0) 0 else 12), dp(6), dp(4)) },
+                )
+            }
             val selected = i == typeIdx
-            val tint = (t.color and 0x00FFFFFF) or 0x33000000
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(9), dp(10), dp(9))
-                background = if (selected) rounded(tint, 8) else null
-                setOnClickListener { typeIdx = i; closeTypePicker(); onPicked() }
+                setPadding(dp(8), dp(7), dp(10), dp(7))
+                background = if (selected) outlined(tint(t.color, 0x1A), tint(t.color, 0x66), 14) else null
+                setOnClickListener { selectType(i); closeTypePicker() }
             }
-            row.addView(
-                text(if (selected) "●" else "○").apply { textSize = 18f; setTextColor(t.color) },
-                LinearLayout.LayoutParams(dp(26), LinearLayout.LayoutParams.WRAP_CONTENT),
-            )
-            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            labels.addView(text(t.label).apply {
-                textSize = 15f
-                setTextColor(t.color)
-                if (selected) typeface = Typeface.DEFAULT_BOLD
-            })
-            labels.addView(text(t.range).apply { textSize = 11f; setTextColor(COLOR_MUTED) })
-            row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            list.addView(
-                row,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                    .apply { setMargins(0, dp(2), 0, dp(2)) },
-            )
+            row.addView(cell(t.code, t.color, selected), params(dp(42), dp(34)).apply { rightMargin = dp(12) })
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(label(t.label, 14f, t.color, medium = true))
+                addView(label(t.range, 11f, COLOR_MUTED))
+            }
+            row.addView(texts, params(0, WRAP, 1f))
+            list.addView(row, params(MATCH, WRAP).apply { setMargins(0, dp(2), 0, dp(2)) })
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(0xFF262626.toInt(), 12).apply { setStroke(dp(1), 0xFF3A3A3A.toInt()) }
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = outlined(COLOR_INK, COLOR_LINE, 24)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
             isClickable = true  // taps on the card must not reach the dimmed background
         }
-        card.addView(text("").apply {
-            textSize = 15f
-            setPadding(dp(4), 0, dp(4), dp(8))
-            this.text = SpannableStringBuilder().part("Value type", COLOR_WHITE, bold = true)
-        })
-        card.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        card.addView(btn("Cancel") { closeTypePicker() }, gap())
+        card.addView(label("Value type", 16f, COLOR_TEXT, medium = true), params(WRAP, WRAP).apply { setMargins(dp(4), 0, 0, dp(10)) })
+        card.addView(ScrollView(this).apply { addView(list) }, params(MATCH, 0, 1f))
+        card.addView(btn("Cancel") { closeTypePicker() }, topGap(10))
         val dim = FrameLayout(this).apply {
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(0xB3000000.toInt())
             setOnClickListener { closeTypePicker() }
         }
-        val cardHeight = (resources.displayMetrics.heightPixels * 0.8f).toInt()
-        dim.addView(card, FrameLayout.LayoutParams(dp(300), cardHeight, Gravity.CENTER))
+        val cardHeight = (resources.displayMetrics.heightPixels * 0.82f).toInt()
+        dim.addView(card, FrameLayout.LayoutParams(dp(310), cardHeight, Gravity.CENTER))
         val dlp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
