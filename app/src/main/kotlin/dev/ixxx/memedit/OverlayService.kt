@@ -704,7 +704,7 @@ class OverlayService : Service() {
         status("Scanning…")
         runProgress(cmd, "Scanning") { r ->
             val last = r.last()
-            if (!last.startsWith("OK")) { status(last); return@run }
+            if (!last.startsWith("OK")) { status(last); return@runProgress }
             scannedType = t; pageOffset = 0; fuzzy = false; savedMode = false
             hitCount = last.split(" ")[1].toIntOrNull() ?: 0
             status("Hits: $hitCount" + (if (last.endsWith("truncated")) " (truncated, narrow with a Next scan)" else "") + timingText(r))
@@ -719,7 +719,7 @@ class OverlayService : Service() {
         status("Taking snapshot…")
         runProgress("SCAN fuzzy $t", "Snapshot") { r ->
             val last = r.last()
-            if (!last.startsWith("OK")) { status(last); return@run }
+            if (!last.startsWith("OK")) { status(last); return@runProgress }
             scannedType = t; pageOffset = 0; fuzzy = true; savedMode = false
             hitCount = last.split(" ")[1].toIntOrNull() ?: 0
             hideEditBar()
@@ -744,7 +744,7 @@ class OverlayService : Service() {
         status("Filtering…")
         runProgress(cmd, "Filtering") { r ->
             val last = r.last()
-            if (!last.startsWith("OK")) { status(last); return@run }
+            if (!last.startsWith("OK")) { status(last); return@runProgress }
             hitCount = last.split(" ")[1].toIntOrNull() ?: 0
             pageOffset = 0
             fuzzy = last.endsWith(" fuzzy")
