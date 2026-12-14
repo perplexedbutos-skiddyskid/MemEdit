@@ -25,8 +25,12 @@ class RootScanner(private val binPath: String) {
         }
     }
 
+    /**
+     * Sends one command and returns its reply lines. Long scans stream "P <done> <total>" lines first; those are not part
+     * of the returned list, they go to [onProgress] (called on the calling thread).
+     */
     @Synchronized
-    fun command(cmd: String): List<String> {
+    fun command(cmd: String, onProgress: ((Long, Long) -> Unit)? = null): List<String> {
         val w = out
         val r = inp
         if (w == null || r == null) return listOf("ERR scanner not started")
@@ -38,6 +42,13 @@ class RootScanner(private val binPath: String) {
             val lines = ArrayList<String>()
             while (true) {
                 val line = r.readLine() ?: return lines + "ERR scanner process ended"
+                if (line.startsWith("P ")) {
+                    val p = line.split(' ')
+                    val d = p.getOrNull(1)?.toLongOrNull()
+                    val t = p.getOrNull(2)?.toLongOrNull()
+                    if (d != null && t != null) onProgress?.invoke(d, t)
+                    continue
+                }
                 lines.add(line)
                 if (line.startsWith("OK") || line.startsWith("ERR")) return lines
             }

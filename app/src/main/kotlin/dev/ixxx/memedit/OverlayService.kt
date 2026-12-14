@@ -105,9 +105,39 @@ private val hexBytePattern = Regex("([0-9A-Fa-f]{2}|\\?\\?)+")
 private const val MAX_SEQUENCE_BYTES = 256
 
 /** Scanner mode tokens (same order as the old [modes] list), with the short label shown in the toggle and the menu text. */
-private val modeKeys = listOf("eq", "changed", "unchanged", "inc", "dec")
-private val modeTokens = listOf("==", "chg", "same", "inc", "dec")
-private val modeNames = listOf("equals the value", "changed", "unchanged", "increased", "decreased")
+private val modeKeys = listOf("eq", "changed", "unchanged", "inc", "dec", "incby", "decby")
+private val modeTokens = listOf("==", "chg", "same", "inc", "dec", "+by", "-by")
+private val modeNames = listOf(
+    "equals the value (or lo~hi range)", "changed", "unchanged", "increased", "decreased",
+    "increased by the value", "decreased by the value",
+)
+
+/** Memory range classes the scanner understands (RANGES command). The scanner's default is [defaultRanges]. */
+private class RangeClass(val tok: String, val label: String, val hint: String)
+
+private val rangeClasses = listOf(
+    RangeClass("Ch", "C++ heap", "[heap]"),
+    RangeClass("Ca", "C++ alloc", "malloc arenas (scudo, jemalloc)"),
+    RangeClass("Cd", "C++ data", "writable data of .so files"),
+    RangeClass("Cb", "C++ bss", ".bss"),
+    RangeClass("Jh", "Java heap", "ART heap spaces"),
+    RangeClass("J", "Java", "other dalvik / ART mappings"),
+    RangeClass("A", "Anonymous", "unnamed private memory"),
+    RangeClass("As", "Ashmem", "/dev/ashmem"),
+    RangeClass("S", "Stack", "[stack]"),
+    RangeClass("V", "Video / device", "/dev and dmabuf"),
+    RangeClass("Xa", "Code app", "executable, /data and /mnt (ARM and HEX search)"),
+    RangeClass("Xs", "Code system", "executable, /system /apex /vendor"),
+    RangeClass("O", "Other", "other writable private mappings"),
+    RangeClass("Sy", "System data", "writable data of the system image"),
+)
+private val defaultRanges = setOf("Ch", "Ca", "Cd", "Cb", "Jh", "J", "A", "S", "O")
+
+private fun formatBytes(b: Long): String = when {
+    b >= (1L shl 30) -> "%.1f GB".format(b / 1073741824.0)
+    b >= (1L shl 20) -> "%.1f MB".format(b / 1048576.0)
+    else -> "${b / 1024} KB"
+}
 
 private fun toHex(b: ByteArray) = b.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
 
@@ -160,6 +190,9 @@ private fun groupOf(key: String) = when (key) {
 
 /** One row of the current result page, as reported by the scanner's LIST command. */
 private class Hit(val addr: String, val kind: String, val frozen: Boolean, val value: String)
+
+/** One entry of the saved list: an address and how to read it. Number types only. */
+private class SavedEntry(val addr: String, val kind: String)
 
 // ---- vector icons drawn on a 24-unit grid, so there are no drawable resources to ship ----
 private enum class Ico { MINIMIZE, CLOSE, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, LOCK, UNLOCK, UNLOCK_ALL, FUNNEL, PENCIL, FUZZY, MORE }
@@ -279,6 +312,8 @@ class OverlayService : Service() {
     private lateinit var editWrap: LinearLayout
     private lateinit var etSet: EditText
     private lateinit var btnFreeze: TextView
+    private lateinit var btnSave: TextView
+    private lateinit var progressFill: View
 
     private var typeIdx = scanTypes.indexOfFirst { it.key == "i32" }
     private var modeIdx = 0
@@ -294,6 +329,13 @@ class OverlayService : Service() {
     private var miniX = 0
     private var miniY = 0
     private var lastPkg = ""
+
+    // fuzzy search: the scanner holds a snapshot and reports only a candidate count until the list fits in memory
+    private var fuzzy = false
+    private val saved = ArrayList<SavedEntry>()
+    private var savedMode = false
+    private var selectedRanges: Set<String> = defaultRanges
+    private var rangeInfo: Map<String, String> = emptyMap()
 
     private val hideStatus = Runnable { if (::statusBar.isInitialized) statusBar.visibility = View.GONE }
 
@@ -545,6 +587,7 @@ class OverlayService : Service() {
             val pid = last.split(" ")[1]
             run("ATTACH $pid") { a ->
                 scannedType = null; hitCount = 0; pageOffset = 0; pageHits = emptyList()
+                fuzzy = false; savedMode = false; saved.clear()  // addresses belong to the previous process
                 hideEditBar()
                 updatePager()
                 val ok = a.last().startsWith("OK")
@@ -557,14 +600,14 @@ class OverlayService : Service() {
     }
 
     // ---- status: a transient strip over the bottom of the table, never a permanent row ----
-    private fun status(s: String) {
+    private fun status(s: String, sticky: Boolean = s.endsWith("…")) {
         if (!::tvStatus.isInitialized) return
         ui.removeCallbacks(hideStatus)
         if (s.isBlank()) { statusBar.visibility = View.GONE; return }
         tvStatus.text = s
         tvStatus.setTextColor(if (s.contains("ERR")) COLOR_TEXT else COLOR_MUTED)
         statusBar.visibility = View.VISIBLE
-        if (!s.endsWith("…")) ui.postDelayed(hideStatus, 4000)
+        if (!sticky) ui.postDelayed(hideStatus, 4000)
         if (s.contains("(detached)")) setTarget(null)  // the scanner dropped the target because it exited
     }
 
@@ -572,6 +615,55 @@ class OverlayService : Service() {
         results.removeAllViews()
         tvEmpty.text = msg
         tvEmpty.visibility = View.VISIBLE
+    }
+
+    /** Thin bar under the input strip: [f] in 0..1 fills it, anything else empties it. */
+    private fun setProgress(f: Float) {
+        if (!::progressFill.isInitialized) return
+        val track = progressFill.parent as? View ?: return
+        val params = progressFill.layoutParams
+        params.width = if (f in 0f..1f) (track.width * f).toInt() else 0
+        progressFill.layoutParams = params
+    }
+
+    private fun buildProgress(): View {
+        progressFill = View(this).apply { setBackgroundColor(COLOR_LIVE) }
+        return FrameLayout(this).apply {
+            setBackgroundColor(COLOR_HAIR)
+            addView(progressFill, FrameLayout.LayoutParams(0, MATCH))
+        }
+    }
+
+    /** Like [run], but the scanner's progress lines drive the bar and the status text while the command works. */
+    private fun runProgress(cmd: String, label: String, done: (List<String>) -> Unit) {
+        setProgress(0f)
+        runCatching {
+            worker.execute {
+                val r = scanner.command(cmd) { d, t ->
+                    ui.post {
+                        if (panel != null && t > 0) {
+                            val f = (d.toFloat() / t).coerceIn(0f, 1f)
+                            setProgress(f)
+                            status("$label ${(f * 100).toInt()}%", sticky = true)
+                        }
+                    }
+                }
+                ui.post {
+                    if (panel != null) {
+                        setProgress(-1f)
+                        done(r)
+                    }
+                }
+            }
+        }
+    }
+
+    /** " · 0.84 s, 8 threads" from the scanner's "I <size> <ms> <threads>" line, or "" when there is none. */
+    private fun timingText(r: List<String>): String {
+        val p = r.firstOrNull { it.startsWith("I ") }?.split(" ") ?: return ""
+        val ms = p.getOrNull(2)?.toLongOrNull() ?: return ""
+        val threads = p.getOrNull(3) ?: return ""
+        return " · %.2f s, %s threads".format(ms / 1000.0, threads)
     }
 
     private fun run(cmd: String, done: (List<String>) -> Unit) {
@@ -589,12 +681,20 @@ class OverlayService : Service() {
 
     private fun updatePager() {
         val end = minOf(pageOffset + pageSize, hitCount)
-        tvPage.text = if (hitCount == 0) "0 / 0" else "${pageOffset + 1}-$end / $hitCount"
+        tvPage.text = when {
+            savedMode -> "${saved.size} saved"
+            fuzzy -> "fuzzy $hitCount"
+            hitCount == 0 -> "0 / 0"
+            else -> "${pageOffset + 1}-$end / $hitCount"
+        }
     }
 
     private fun pageForward() {
-        if (pageOffset + pageSize < hitCount) { pageOffset += pageSize; refresh() }
+        if (!savedMode && !fuzzy && pageOffset + pageSize < hitCount) { pageOffset += pageSize; refresh() }
     }
+
+    private fun fuzzyMessage() =
+        "Fuzzy: $hitCount candidates. Change the value in the game, then press Next (chg, same, inc, dec, +by, -by, ==)"
 
     // ---- scan actions ----
     private fun runScan() {
@@ -602,12 +702,28 @@ class OverlayService : Service() {
         val cmd = scanCommand(t, etValue.text.toString())
         if (cmd == null) { status(inputProblem(t)); return }
         status("Scanning…")
-        run(cmd) { r ->
+        runProgress(cmd, "Scanning") { r ->
             val last = r.last()
             if (!last.startsWith("OK")) { status(last); return@run }
-            scannedType = t; pageOffset = 0
+            scannedType = t; pageOffset = 0; fuzzy = false; savedMode = false
             hitCount = last.split(" ")[1].toIntOrNull() ?: 0
-            status("Hits: $hitCount" + if (last.endsWith("truncated")) " (truncated, narrow with a Next scan)" else "")
+            status("Hits: $hitCount" + (if (last.endsWith("truncated")) " (truncated, narrow with a Next scan)" else "") + timingText(r))
+            refresh()
+        }
+    }
+
+    /** Unknown initial value: the scanner snapshots the selected ranges for the current number type. */
+    private fun runFuzzy() {
+        val t = scanTypes[typeIdx].key
+        if (t !in numericKinds) { status("Fuzzy search needs Dword, Float, Double, Word, Byte or Qword"); return }
+        status("Taking snapshot…")
+        runProgress("SCAN fuzzy $t", "Snapshot") { r ->
+            val last = r.last()
+            if (!last.startsWith("OK")) { status(last); return@run }
+            scannedType = t; pageOffset = 0; fuzzy = true; savedMode = false
+            hitCount = last.split(" ")[1].toIntOrNull() ?: 0
+            hideEditBar()
+            status("Snapshot taken: $hitCount candidates" + timingText(r))
             refresh()
         }
     }
@@ -618,50 +734,120 @@ class OverlayService : Service() {
         val m = modeKeys[modeIdx]
         // Byte sequences re-check the original pattern on eq, so they need no value.
         val cmd = when {
+            m == "incby" || m == "decby" ->
+                if (t in sequenceKeys) null else encodeArg(t, etValue.text.toString(), allowWildcards = false)?.let { "NEXT $m $it" }
             m != "eq" -> "NEXT $m"
             t in sequenceKeys -> "NEXT eq"
             else -> encodeArg(t, etValue.text.toString(), allowWildcards = false)?.let { "NEXT eq $it" }
         }
-        if (cmd == null) { status("Enter a value for =="); return }
+        if (cmd == null) { status("Enter a number for ${modeTokens[modeIdx]}"); return }
         status("Filtering…")
-        run(cmd) { r ->
+        runProgress(cmd, "Filtering") { r ->
             val last = r.last()
             if (!last.startsWith("OK")) { status(last); return@run }
             hitCount = last.split(" ")[1].toIntOrNull() ?: 0
             pageOffset = 0
-            status("Hits: $hitCount")
+            fuzzy = last.endsWith(" fuzzy")
+            savedMode = false
+            status((if (fuzzy) "Candidates: $hitCount (still fuzzy)" else "Hits: $hitCount") + timingText(r))
             refresh()
         }
     }
 
     // ---- results ----
+    private fun parseHitLine(l: String): Hit? {
+        if (!l.startsWith("H ")) return null
+        // H <addr> <kind> <F|U> <value>; the value is the rest of the line
+        val p = l.split(" ", limit = 5)
+        if (p.size < 5) return null
+        return Hit(p[1], p[2], p[3] == "F", p[4])
+    }
+
+    private fun applyHits(hits: List<Hit>) {
+        pageHits = hits
+        val sel = selected
+        selected = if (sel == null) null else hits.firstOrNull { it.addr == sel.addr }
+        if (!editBatch && selected == null && editWrap.visibility == View.VISIBLE) hideEditBar()
+        syncEditBar()
+        renderRows()
+        updatePager()
+    }
+
     private fun refresh() {
+        if (savedMode) { refreshSaved(); return }
         if (scannedType == null) return
-        run("LIST $pageOffset $pageSize") { r ->
-            val hits = ArrayList<Hit>()
-            for (l in r) {
-                if (!l.startsWith("H ")) continue
-                // H <addr> <kind> <F|U> <value>; the value is the rest of the line
-                val p = l.split(" ", limit = 5)
-                if (p.size < 5) continue
-                hits.add(Hit(p[1], p[2], p[3] == "F", p[4]))
-            }
-            pageHits = hits
-            val sel = selected
-            selected = if (sel == null) null else hits.firstOrNull { it.addr == sel.addr }
-            if (!editBatch && selected == null && editWrap.visibility == View.VISIBLE) hideEditBar()
-            syncEditBar()
-            renderRows()
+        if (fuzzy) {
+            pageHits = emptyList()
+            showEmpty(fuzzyMessage())
             updatePager()
+            return
+        }
+        run("LIST $pageOffset $pageSize") { r ->
+            applyHits(r.mapNotNull { parseHitLine(it) })
             val last = r.last()
             if (last.startsWith("ERR")) status(last)
         }
     }
 
+    // ---- saved list: addresses kept on this side, values read live with READ ----
+    private fun refreshSaved() {
+        if (saved.isEmpty()) { applyHits(emptyList()); return }
+        val entries = saved.toList()
+        runCatching {
+            worker.execute {
+                val hits = ArrayList<Hit>()
+                var err: String? = null
+                for (e in entries) {
+                    val r = scanner.command("READ ${e.addr} ${e.kind}")
+                    val h = r.firstNotNullOfOrNull { parseHitLine(it) }
+                    if (h != null) hits.add(h) else {
+                        hits.add(Hit(e.addr, e.kind, false, "?"))
+                        if (err == null) err = r.lastOrNull()
+                    }
+                }
+                ui.post {
+                    if (panel != null && savedMode) {
+                        applyHits(hits)
+                        err?.let { status(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toggleSaved() {
+        hideEditBar()
+        savedMode = !savedMode
+        if (savedMode) refreshSaved()
+        else if (scannedType == null) { pageHits = emptyList(); showEmpty("Enter a value and press Scan"); updatePager() }
+        else refresh()
+    }
+
+    private fun toggleSaveSelected() {
+        val h = selected ?: return
+        if (savedMode) {
+            saved.removeAll { it.addr == h.addr }
+            hideEditBar()
+            refreshSaved()
+            status("Removed. ${saved.size} saved")
+            return
+        }
+        if (h.kind !in numericKinds && h.kind != "xor") { status("Only number types can be saved"); return }
+        if (saved.none { it.addr == h.addr }) saved.add(SavedEntry(h.addr, h.kind))
+        status("Saved. ${saved.size} in the list")
+    }
+
     private fun renderRows() {
         results.removeAllViews()
         if (pageHits.isEmpty()) {
-            showEmpty(if (hitCount == 0) "No matches" else "Nothing on this page")
+            showEmpty(
+                when {
+                    savedMode -> "Saved list is empty. Tap a result, then Save"
+                    fuzzy -> fuzzyMessage()
+                    hitCount == 0 -> "No matches"
+                    else -> "Nothing on this page"
+                },
+            )
             return
         }
         tvEmpty.visibility = View.GONE
@@ -728,6 +914,7 @@ class OverlayService : Service() {
         etSet.setText(if (h.kind in numericKinds) h.value else "")
         etSet.setSelection(etSet.text.length)
         btnFreeze.visibility = View.VISIBLE
+        btnSave.visibility = View.VISIBLE
         syncEditBar()
         editWrap.visibility = View.VISIBLE
         highlightRows()
@@ -742,6 +929,7 @@ class OverlayService : Service() {
         etSet.hint = "Value for all ${pageHits.size}"
         etSet.setText("")
         btnFreeze.visibility = View.GONE
+        btnSave.visibility = View.GONE
         editWrap.visibility = View.VISIBLE
         highlightRows()
         focusField(etSet)
@@ -760,6 +948,7 @@ class OverlayService : Service() {
     private fun syncEditBar() {
         val s = selected ?: return
         btnFreeze.text = if (s.frozen) "Unfreeze" else "Freeze"
+        btnSave.text = if (savedMode) "Remove" else "Save"
     }
 
     private fun applySet() {
@@ -905,6 +1094,11 @@ class OverlayService : Service() {
 
     private fun showMoreMenu(anchor: View) {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(menuRow(null, 0, "Memory ranges…", null, false) { dismissPopup(); showRangesPopup(anchor) })
+        list.addView(menuRow(null, 0, if (savedMode) "Back to results" else "Saved list (${saved.size})", null, false) {
+            dismissPopup()
+            toggleSaved()
+        })
         list.addView(menuRow(null, 0, "Refresh results", null, false) { dismissPopup(); refresh() })
         list.addView(menuRow(null, 0, "First page", null, false) { dismissPopup(); pageOffset = 0; refresh() })
         list.addView(menuRow(null, 0, "Last page", null, false) {
@@ -913,6 +1107,52 @@ class OverlayService : Service() {
             refresh()
         })
         showPopup(anchor, list, 190, openUp = true, alignEnd = true)
+    }
+
+    // ---- memory ranges: which mappings the next scan reads (scanner RANGES / REGIONS commands) ----
+    private fun updateRegionText() {
+        tvRegion.text = if (selectedRanges == defaultRanges) "default ranges" else "${selectedRanges.size} ranges"
+    }
+
+    private fun applyRanges(arg: String, then: () -> Unit) {
+        run("RANGES $arg") { r ->
+            val last = r.last()
+            if (!last.startsWith("OK")) { status(last); return@run }
+            selectedRanges = last.removePrefix("OK").trim().split(",").filter { it.isNotEmpty() }.toSet()
+            updateRegionText()
+            then()
+        }
+    }
+
+    private fun showRangesPopup(anchor: View) {
+        run("REGIONS") { r ->
+            val info = HashMap<String, String>()
+            for (l in r) {
+                if (!l.startsWith("G ")) continue
+                val p = l.split(" ")
+                if (p.size < 5) continue
+                val n = p[2].toLongOrNull() ?: continue
+                val bytes = p[3].toLongOrNull() ?: continue
+                info[p[1]] = if (n == 0L) "none in this process" else "$n regions, ${formatBytes(bytes)}"
+            }
+            rangeInfo = info  // empty when no process is attached: the rows then show their description instead
+            renderRangesPopup(anchor)
+        }
+    }
+
+    private fun renderRangesPopup(anchor: View) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(menuRow(null, 0, "Default ranges", null, false) { applyRanges("default") { renderRangesPopup(anchor) } })
+        list.addView(menuRow(null, 0, "All ranges", null, false) { applyRanges("all") { renderRangesPopup(anchor) } })
+        rangeClasses.forEach { c ->
+            val on = c.tok in selectedRanges
+            list.addView(menuRow(c.tok, if (on) COLOR_TEXT else COLOR_MUTED, c.label, rangeInfo[c.tok] ?: c.hint, on) {
+                val next = if (on) selectedRanges - c.tok else selectedRanges + c.tok
+                if (next.isEmpty()) status("Keep at least one range")
+                else applyRanges(rangeClasses.map { it.tok }.filter { it in next }.joinToString(",")) { renderRangesPopup(anchor) }
+            })
+        }
+        showPopup(anchor, list, 300, openUp = true, alignEnd = true)
     }
 
     // ---- minimize: the window shrinks to a small draggable tile so the game is usable again ----
@@ -1055,12 +1295,14 @@ class OverlayService : Service() {
     private fun buildEditBar(): View {
         etSet = edit("New value", 13f) { applySet() }
         btnFreeze = flatBtn("Freeze") { applyFreeze() }
+        btnSave = flatBtn("Save") { toggleSaveSelected() }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(COLOR_SURFACE)
             addView(etSet, params(0, MATCH, 1f))
             addView(flatBtn("Set") { applySet() }, params(WRAP, dp(28)).apply { rightMargin = dp(6) })
+            addView(btnSave, params(WRAP, dp(28)).apply { rightMargin = dp(6) })
             addView(btnFreeze, params(WRAP, dp(28)).apply { rightMargin = dp(2) })
             addView(iconBtn(Ico.CLOSE, COLOR_MUTED, 14) { hideEditBar() }, params(dp(36), MATCH))
         }
@@ -1075,8 +1317,8 @@ class OverlayService : Service() {
 
     private fun buildFooter(): View {
         tvPage = mono("0 / 0", 11f, COLOR_MUTED).apply { isSingleLine = true }
-        // Region indicator: the scanner protocol has no region report yet, so this stays "—" instead of showing made-up data.
-        tvRegion = mono("—", 11f, COLOR_MUTED).apply { isSingleLine = true }
+        // Range indicator: shows the ranges selected in the scanner ("default ranges" until changed).
+        tvRegion = mono("default ranges", 11f, COLOR_MUTED).apply { isSingleLine = true }
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1092,8 +1334,7 @@ class OverlayService : Service() {
             addView(iconBtn(Ico.UNLOCK_ALL, COLOR_TEXT, 18) {
                 run("UNFREEZEALL") { status(it.last()); refresh() }
             }, params(dp(36), MATCH))
-            // Gated: the protocol I was given has no unknown-initial-value scan to back this.
-            addView(iconBtn(Ico.FUZZY, COLOR_MUTED, 18) { status("Fuzzy search is not supported by the scanner yet") }, params(dp(36), MATCH))
+            addView(iconBtn(Ico.FUZZY, COLOR_TEXT, 18) { runFuzzy() }, params(dp(36), MATCH))
             addView(iconBtn(Ico.MORE, COLOR_TEXT, 18) { showMoreMenu(it) }, params(dp(36), MATCH))
         }
     }
@@ -1149,7 +1390,7 @@ class OverlayService : Service() {
             addView(topBar, params(MATCH, dp(40)))
             addView(hairline(), params(MATCH, HAIRLINE_PX))
             addView(strip, params(MATCH, dp(48)))
-            addView(hairline(), params(MATCH, HAIRLINE_PX))
+            addView(buildProgress(), params(MATCH, dp(2)))
             addView(header, params(MATCH, dp(28)))
             addView(hairline(), params(MATCH, HAIRLINE_PX))
             addView(frame, params(MATCH, 0, 1f))
