@@ -7,11 +7,20 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,7 +35,7 @@ import android.widget.TextView
 import java.util.concurrent.Executors
 
 /** One entry of the value-type picker. [key] is the token the native scanner understands. */
-private class ScanType(val key: String, val label: String, val range: String, val hint: String)
+private class ScanType(val key: String, val label: String, val range: String, val hint: String, val color: Int)
 
 private const val HINT_NUMBER = "number to search"
 private const val HINT_TEXT = "text to search"
@@ -34,22 +43,49 @@ private const val HINT_HEX = "hex bytes, ?? = any byte, e.g. 48 65 ?? 6C"
 private const val HINT_INSN = "instruction bytes in memory order, hex"
 
 private val scanTypes = listOf(
-    ScanType("auto", "Auto", "every number type that fits the value (slow)", HINT_NUMBER),
-    ScanType("i32", "Dword", "-2,147,483,648 to 4,294,967,295", HINT_NUMBER),
-    ScanType("f32", "Float", "32-bit float", HINT_NUMBER),
-    ScanType("f64", "Double", "64-bit float", HINT_NUMBER),
-    ScanType("i16", "Word", "-32,768 to 65,535", HINT_NUMBER),
-    ScanType("i8", "Byte", "-128 to 255", HINT_NUMBER),
-    ScanType("i64", "Qword", "64-bit integer", HINT_NUMBER),
-    ScanType("xor", "Xor", "two adjacent dwords, value = first xor second", HINT_NUMBER),
-    ScanType("utf8", "Text UTF-8", "text as UTF-8 bytes", HINT_TEXT),
-    ScanType("utf16", "Text UTF-16LE", "text as UTF-16LE bytes", HINT_TEXT),
-    ScanType("hex", "HEX", "raw bytes, ?? matches any byte", HINT_HEX),
-    ScanType("textall", "Text UTF-8 + UTF-16LE", "the text in both encodings in one scan", HINT_TEXT),
-    ScanType("arm32", "ARM (x32)", "4-byte instruction encoding, hex", HINT_INSN),
-    ScanType("thumb", "Thumb", "2 or 4-byte instruction encoding, hex", HINT_INSN),
-    ScanType("arm64", "ARM (x64)", "4-byte instruction encoding, hex", HINT_INSN),
+    ScanType("auto", "Auto", "every number type that fits the value (slow)", HINT_NUMBER, 0xFFCFD8DC.toInt()),
+    ScanType("i32", "Dword", "-2,147,483,648 to 4,294,967,295", HINT_NUMBER, 0xFF4FC3F7.toInt()),
+    ScanType("f32", "Float", "32-bit float", HINT_NUMBER, 0xFFFF8A65.toInt()),
+    ScanType("f64", "Double", "64-bit float", HINT_NUMBER, 0xFFFFD54F.toInt()),
+    ScanType("i16", "Word", "-32,768 to 65,535", HINT_NUMBER, 0xFF81C784.toInt()),
+    ScanType("i8", "Byte", "-128 to 255", HINT_NUMBER, 0xFFF48FB1.toInt()),
+    ScanType("i64", "Qword", "64-bit integer", HINT_NUMBER, 0xFF82A8FF.toInt()),
+    ScanType("xor", "Xor", "two adjacent dwords, value = first xor second", HINT_NUMBER, 0xFFB39DDB.toInt()),
+    ScanType("utf8", "Text UTF-8", "text as UTF-8 bytes", HINT_TEXT, 0xFFFFB74D.toInt()),
+    ScanType("utf16", "Text UTF-16LE", "text as UTF-16LE bytes", HINT_TEXT, 0xFFDCE775.toInt()),
+    ScanType("hex", "HEX", "raw bytes, ?? matches any byte", HINT_HEX, 0xFFE0E0E0.toInt()),
+    ScanType("textall", "Text UTF-8 + UTF-16LE", "the text in both encodings in one scan", HINT_TEXT, 0xFFBCAAA4.toInt()),
+    ScanType("arm32", "ARM (x32)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF4DD0E1.toInt()),
+    ScanType("thumb", "Thumb", "2 or 4-byte instruction encoding, hex", HINT_INSN, 0xFF26A69A.toInt()),
+    ScanType("arm64", "ARM (x64)", "4-byte instruction encoding, hex", HINT_INSN, 0xFF80DEEA.toInt()),
 )
+
+// Panel palette. Value types are colour coded: numbers use distinct hues, text is warm, instructions are teal.
+private val COLOR_BTN = 0xFF3C3C3C.toInt()
+private val COLOR_ACCENT = 0xFF2F6DA3.toInt()
+private val COLOR_CLOSE = 0xFF8A3B3B.toInt()
+private val COLOR_FIELD = 0xFF151515.toInt()
+private val COLOR_DIVIDER = 0xFF262626.toInt()
+private val COLOR_MUTED = 0xFF9A9A9A.toInt()
+private val COLOR_ERR = 0xFFFF8A80.toInt()
+private val COLOR_OK = 0xFF81C784.toInt()
+private val COLOR_FROZEN = 0xFF80D8FF.toInt()
+private val COLOR_FROZEN_BTN = 0xFF2C5A73.toInt()
+private val COLOR_WHITE = 0xFFFFFFFF.toInt()
+
+private fun kindColor(key: String) = scanTypes.firstOrNull { it.key == key }?.color ?: COLOR_MUTED
+private fun kindLabel(key: String) = scanTypes.firstOrNull { it.key == key }?.label ?: key
+
+/** Appends [text] in [color]; returns the builder so calls chain. */
+private fun SpannableStringBuilder.part(text: String, color: Int, bold: Boolean = false, mono: Boolean = false): SpannableStringBuilder {
+    if (text.isEmpty()) return this
+    val start = length
+    append(text)
+    setSpan(ForegroundColorSpan(color), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    if (bold) setSpan(StyleSpan(Typeface.BOLD), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    if (mono) setSpan(TypefaceSpan("monospace"), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    return this
+}
 
 private val sequenceKeys = setOf("utf8", "utf16", "hex", "arm32", "thumb", "arm64", "textall")
 private val hexBytePattern = Regex("([0-9A-Fa-f]{2}|\\?\\?)+")
@@ -168,7 +204,12 @@ class OverlayService : Service() {
     }
 
     // ---- view helpers ----
-    private fun btn(text: String, onClick: (Button) -> Unit) = Button(this).apply {
+    private fun rounded(color: Int, radiusDp: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun btn(text: CharSequence, fill: Int = COLOR_BTN, onClick: (Button) -> Unit) = Button(this).apply {
         this.text = text
         isAllCaps = false
         textSize = 12f
@@ -176,18 +217,20 @@ class OverlayService : Service() {
         minimumHeight = 0
         minWidth = 0
         minimumWidth = 0
-        setTextColor(0xFFFFFFFF.toInt())
-        setBackgroundColor(0xFF444444.toInt())
-        setPadding(dp(8), dp(6), dp(8), dp(6))
+        setTextColor(COLOR_WHITE)
+        background = RippleDrawable(ColorStateList.valueOf(0x44FFFFFF), rounded(fill, 6), rounded(COLOR_WHITE, 6))
+        setPadding(dp(10), dp(8), dp(10), dp(8))
         setOnClickListener { releaseFocus(); onClick(this) }
     }
 
     private fun edit(hint: String) = EditText(this).apply {
         this.hint = hint
-        setHintTextColor(0xFF888888.toInt())
-        setTextColor(0xFFFFFFFF.toInt())
+        setHintTextColor(0xFF777777.toInt())
+        setTextColor(COLOR_WHITE)
         textSize = 13f
         isSingleLine = true
+        background = rounded(COLOR_FIELD, 6)
+        setPadding(dp(10), dp(8), dp(10), dp(8))
         setOnTouchListener { _, ev ->
             if (ev.action == MotionEvent.ACTION_DOWN) acquireFocus()
             false
@@ -200,12 +243,47 @@ class OverlayService : Service() {
         setTextColor(0xFFDDDDDD.toInt())
     }
 
+    private fun gap() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        .apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
+
+    private fun smallGap() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        .apply { setMargins(dp(3), 0, 0, 0) }
+
     private fun row(vararg views: View) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        views.forEach { addView(it, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)) }
+        gravity = Gravity.CENTER_VERTICAL
+        views.forEach { v ->
+            addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+        }
     }
 
-    private fun status(s: String) { tvStatus.text = s }
+    private fun status(s: String) {
+        tvStatus.text = s
+        tvStatus.setTextColor(
+            when {
+                s.contains("ERR") -> COLOR_ERR
+                s == "Root scanner ready" -> COLOR_OK
+                else -> COLOR_MUTED
+            }
+        )
+    }
+
+    private fun showEmpty(msg: String) {
+        results.removeAllViews()
+        results.addView(
+            text(msg).apply {
+                setTextColor(COLOR_MUTED)
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(28), dp(8), dp(28))
+            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+        )
+    }
+
+    private fun typeButtonText(): CharSequence {
+        val t = scanTypes[typeIdx]
+        return SpannableStringBuilder().part("type  ", COLOR_MUTED).part("● ", t.color).part(t.label, t.color, bold = true)
+    }
 
     private fun run(cmd: String, done: (List<String>) -> Unit) {
         runCatching { worker.execute { val r = scanner.command(cmd); ui.post { if (panel != null) done(r) } } }
@@ -214,18 +292,24 @@ class OverlayService : Service() {
     private fun buildPanel() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xEE202020.toInt())
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = rounded(0xF2202020.toInt(), 12).apply { setStroke(dp(1), 0xFF3A3A3A.toInt()) }
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // header: drag handle, collapse, close
-        val title = text("MemEdit  (drag here)").apply { textSize = 13f }
+        val title = text("").apply {
+            textSize = 13f
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            this.text = SpannableStringBuilder().part("MemEdit", COLOR_WHITE, bold = true).part("   drag to move", COLOR_MUTED)
+        }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(btn("–") { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
-            addView(btn("X") { stopSelf() })
+            addView(btn("–") { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE }, smallGap())
+            addView(btn("X", fill = COLOR_CLOSE) { stopSelf() }, smallGap())
         }
         var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f
         title.setOnTouchListener { _, ev ->
@@ -243,7 +327,7 @@ class OverlayService : Service() {
 
         // attach
         etPkg = edit("package name, e.g. com.company.game")
-        body.addView(etPkg)
+        body.addView(etPkg, gap())
         body.addView(btn("Attach") {
             val pkg = etPkg.text.toString().trim()
             if (!Regex("[A-Za-z0-9._]+").matches(pkg)) { status("Enter a valid package name"); return@btn }
@@ -252,23 +336,25 @@ class OverlayService : Service() {
                 val last = r.last()
                 if (!last.startsWith("OK")) { status(last); return@run }
                 run("ATTACH ${last.split(" ")[1]}") { a ->
-                    scannedType = null; hitCount = 0; pageOffset = 0; results.removeAllViews()
+                    scannedType = null; hitCount = 0; pageOffset = 0
+                    tvPage.text = "0-0 / 0"
+                    showEmpty(if (a.last().startsWith("OK")) "Attached. Run a New scan." else "Not attached.")
                     status(a.last())
                 }
             }
-        })
+        }, gap())
 
         // scan controls
         etValue = edit("value to search")
-        body.addView(etValue)
-        val bType = btn("type: ${scanTypes[typeIdx].label}") { b ->
+        body.addView(etValue, gap())
+        val bType = btn(typeButtonText()) { b ->
             showTypePicker {
-                b.text = "type: ${scanTypes[typeIdx].label}"
+                b.text = typeButtonText()
                 etValue.hint = scanTypes[typeIdx].hint
             }
         }
         etValue.hint = scanTypes[typeIdx].hint
-        val bNew = btn("New scan") {
+        val bNew = btn("New scan", fill = COLOR_ACCENT) {
             val t = scanTypes[typeIdx].key
             val cmd = scanCommand(t, etValue.text.toString())
             if (cmd == null) { status(inputProblem(t)); return@btn }
@@ -285,7 +371,7 @@ class OverlayService : Service() {
         body.addView(row(bType, bNew))
 
         val bMode = btn("mode: ${modes[0]}") { b -> modeIdx = (modeIdx + 1) % modes.size; b.text = "mode: ${modes[modeIdx]}" }
-        val bNext = btn("Next scan") {
+        val bNext = btn("Next scan", fill = COLOR_ACCENT) {
             val t = scannedType
             if (t == null) { status("Run a New scan first"); return@btn }
             val m = modes[modeIdx]
@@ -308,14 +394,24 @@ class OverlayService : Service() {
         }
         body.addView(row(bMode, bNext))
 
-        tvStatus = text("Starting scanner…")
-        body.addView(tvStatus)
+        tvStatus = text("Starting scanner…").apply {
+            setTextColor(COLOR_MUTED)
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        body.addView(tvStatus, gap())
 
         // results
         results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(ScrollView(this).apply { addView(results) }, LinearLayout.LayoutParams(-1, dp(200)))
+        showEmpty("Attach to a game, then run a New scan.")
+        body.addView(
+            ScrollView(this).apply {
+                background = rounded(COLOR_FIELD, 8)
+                addView(results)
+            },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(210)).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) },
+        )
 
-        tvPage = text("")
+        tvPage = text("0-0 / 0").apply { gravity = Gravity.CENTER }
         body.addView(row(
             btn("◀") { pageOffset = maxOf(0, pageOffset - pageSize); refresh() },
             tvPage,
@@ -324,12 +420,12 @@ class OverlayService : Service() {
         ))
 
         etSet = edit("value for Set / Freeze")
-        body.addView(etSet)
+        body.addView(etSet, gap())
         body.addView(btn("Unfreeze all") {
             run("UNFREEZEALL") { status(it.last()); refresh() }
-        })
+        }, gap())
 
-        root.addView(body)
+        root.addView(body, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
         panel = root
 
         lp = WindowManager.LayoutParams(
@@ -349,15 +445,45 @@ class OverlayService : Service() {
         if (scannedType == null) return
         run("LIST $pageOffset $pageSize") { r ->
             results.removeAllViews()
+            var rows = 0
             for (l in r) {
                 if (!l.startsWith("H ")) continue
                 // H <addr> <kind> <F|U> <value>; the value is the rest of the line
                 val p = l.split(" ", limit = 5)
                 if (p.size < 5) continue
                 val addr = p[1]; val kind = p[2]; val frozen = p[3] == "F"; val value = p[4]
-                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                line.addView(text("$addr $kind = $value" + if (frozen) " [F]" else ""),
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                val color = kindColor(kind)
+                if (rows > 0) {
+                    results.addView(
+                        View(this).apply { setBackgroundColor(COLOR_DIVIDER) },
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)),
+                    )
+                }
+                rows++
+                // first line: address and type tag, second line: the value, both coloured by type
+                val info = text("").apply {
+                    textSize = 11f
+                    this.text = SpannableStringBuilder()
+                        .part(addr, COLOR_MUTED, mono = true)
+                        .part("  ${kindLabel(kind)}", color, bold = true)
+                        .part(if (frozen) "  frozen" else "", COLOR_FROZEN)
+                }
+                val valueView = text(value).apply {
+                    textSize = 14f
+                    setTextColor(color)
+                    typeface = Typeface.MONOSPACE
+                }
+                val left = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(info)
+                    addView(valueView)
+                }
+                val line = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(6), dp(5), dp(4), dp(5))
+                }
+                line.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 // Set and Freeze encode the Set field for this hit's own kind (matters for Auto and the two-encoding text scan).
                 fun setArg(): String? {
                     val a = encodeArg(kind, etSet.text.toString(), allowWildcards = false)
@@ -367,17 +493,18 @@ class OverlayService : Service() {
                 line.addView(btn("Set") {
                     val a = setArg() ?: return@btn
                     run("WRITE $addr $kind $a") { w -> status(w.last()); refresh() }
-                })
-                line.addView(btn(if (frozen) "Unfrz" else "Frz") {
+                }, smallGap())
+                line.addView(btn(if (frozen) "Unfrz" else "Frz", fill = if (frozen) COLOR_FROZEN_BTN else COLOR_BTN) {
                     if (frozen) {
                         run("UNFREEZE $addr") { w -> status(w.last()); refresh() }
                     } else {
                         val a = setArg() ?: return@btn
                         run("FREEZE $addr $kind $a") { w -> status(w.last()); refresh() }
                     }
-                })
+                }, smallGap())
                 results.addView(line)
             }
+            if (rows == 0) showEmpty(if (hitCount == 0) "No matches." else "Nothing on this page.")
             val end = minOf(pageOffset + pageSize, hitCount)
             tvPage.text = "${if (hitCount == 0) 0 else pageOffset + 1}-$end / $hitCount"
             val last = r.last()
@@ -385,37 +512,51 @@ class OverlayService : Service() {
         }
     }
 
-    // ---- value type picker: a centered list over a dimmed full-screen overlay ----
+    // ---- value type picker: a centered card over a dimmed full-screen overlay, rows coloured by type ----
     private fun showTypePicker(onPicked: () -> Unit) {
         if (typeDialog != null) return
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scanTypes.forEachIndexed { i, t ->
             val selected = i == typeIdx
+            val tint = (t.color and 0x00FFFFFF) or 0x33000000
             val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                if (selected) setBackgroundColor(0xFF3A3A3A.toInt())
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = if (selected) rounded(tint, 8) else null
                 setOnClickListener { typeIdx = i; closeTypePicker(); onPicked() }
             }
-            row.addView(text("${if (selected) "●" else "○"}  ${t.label}").apply {
-                textSize = 14f
-                setTextColor(if (selected) 0xFFFFFFFF.toInt() else 0xFFDDDDDD.toInt())
+            row.addView(
+                text(if (selected) "●" else "○").apply { textSize = 18f; setTextColor(t.color) },
+                LinearLayout.LayoutParams(dp(26), LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+            val labels = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            labels.addView(text(t.label).apply {
+                textSize = 15f
+                setTextColor(t.color)
+                if (selected) typeface = Typeface.DEFAULT_BOLD
             })
-            row.addView(text(t.range).apply {
-                setTextColor(0xFF9A9A9A.toInt())
-                setPadding(dp(22), 0, 0, 0)
-            })
-            list.addView(row)
+            labels.addView(text(t.range).apply { textSize = 11f; setTextColor(COLOR_MUTED) })
+            row.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            list.addView(
+                row,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    .apply { setMargins(0, dp(2), 0, dp(2)) },
+            )
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF2A2A2A.toInt())
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = rounded(0xFF262626.toInt(), 12).apply { setStroke(dp(1), 0xFF3A3A3A.toInt()) }
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             isClickable = true  // taps on the card must not reach the dimmed background
         }
-        card.addView(text("Value type").apply { textSize = 14f })
-        card.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        card.addView(btn("Cancel") { closeTypePicker() })
+        card.addView(text("").apply {
+            textSize = 15f
+            setPadding(dp(4), 0, dp(4), dp(8))
+            this.text = SpannableStringBuilder().part("Value type", COLOR_WHITE, bold = true)
+        })
+        card.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        card.addView(btn("Cancel") { closeTypePicker() }, gap())
         val dim = FrameLayout(this).apply {
             setBackgroundColor(0x99000000.toInt())
             setOnClickListener { closeTypePicker() }
