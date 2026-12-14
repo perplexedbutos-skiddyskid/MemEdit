@@ -1,8 +1,0 @@
-cmake_minimum_required(VERSION 3.22)
-project(memscanner CXX)
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-add_executable(scanner scanner.cpp)
-target_compile_definitions(scanner PRIVATE _FILE_OFFSET_BITS=64)
-target_compile_options(scanner PRIVATE -Wall -Wextra -O3)
-target_link_options(scanner PRIVATE -s)
