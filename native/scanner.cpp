@@ -35,6 +35,7 @@ constexpr size_t kMaxHits = 3'000'000;       // memory cap: 24 bytes per hit
 constexpr uint64_t kMaxUserAddr = 1ull << 62; // keeps addresses valid as signed off_t
 constexpr uint64_t kMaxSnapshotBytes = 8ull << 30;  // fuzzy search: largest snapshot file
 constexpr uint64_t kMaxBitmapBytes = 512ull << 20;  // fuzzy search: largest candidate bitmap in RAM
+constexpr size_t kMaxProcs = 4096;                 // PROCS: most processes listed
 
 // Value kinds. The first seven are numbers, the rest are byte sequences.
 // Xor is two adjacent dwords [A][B] at addr and addr+4; its value is A ^ B (shown as a signed 32-bit number).
@@ -630,6 +631,39 @@ void cmdFind(std::istringstream& is) {
   int pid = findPid(name);
   if (pid < 0) { reply("ERR process not running: " + name); return; }
   reply("OK " + std::to_string(pid));
+}
+
+// PROCS: one "S <pid> <uid> <rss kB> <name>" line per live process that has a cmdline (kernel threads have none),
+// then "OK <count>". <name> is the same string ATTACH records, so a listed entry attaches to exactly that pid.
+void cmdProcs() {
+  DIR* d = opendir("/proc");
+  if (!d) { reply(std::string("ERR open /proc: ") + strerror(errno)); return; }
+  const long long pageKb = sysconf(_SC_PAGESIZE) / 1024;
+  size_t n = 0;
+  while (dirent* e = readdir(d)) {
+    char* end = nullptr;
+    long pid = strtol(e->d_name, &end, 10);
+    if (*end || pid <= 0) continue;
+    std::string name = readCmdline(static_cast<int>(pid));
+    if (name.empty()) continue;
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%ld", pid);
+    struct stat st;
+    if (stat(p, &st) != 0) continue;  // exited while listing
+    long long rssKb = 0;
+    snprintf(p, sizeof p, "/proc/%ld/statm", pid);
+    if (FILE* f = fopen(p, "r")) {
+      long long size = 0, resident = 0;
+      if (fscanf(f, "%lld %lld", &size, &resident) == 2) rssKb = resident * pageKb;
+      fclose(f);
+    }
+    for (char& c : name) if (static_cast<unsigned char>(c) < 0x20) c = '?';  // keep the reply one line per process
+    reply("S " + std::to_string(pid) + " " + std::to_string(static_cast<unsigned long>(st.st_uid)) + " " +
+          std::to_string(rssKb) + " " + name);
+    if (++n >= kMaxProcs) break;
+  }
+  closedir(d);
+  reply("OK " + std::to_string(n));
 }
 
 void cmdAttach(std::istringstream& is) {
@@ -1530,6 +1564,7 @@ int main() {
     if (cmd == "QUIT") break;
     else if (cmd == "PING") cmdPing();
     else if (cmd == "FIND") cmdFind(is);
+    else if (cmd == "PROCS") cmdProcs();
     else if (cmd == "ATTACH") cmdAttach(is);
     else if (cmd == "SCAN") cmdScan(is);
     else if (cmd == "NEXT") cmdNext(is);
