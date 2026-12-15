@@ -15,15 +15,18 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
@@ -194,6 +197,12 @@ private class Hit(val addr: String, val kind: String, val frozen: Boolean, val v
 /** One entry of the saved list: an address and how to read it. Number types only. */
 private class SavedEntry(val addr: String, val kind: String)
 
+/** One row of the scanner's PROCS reply. [label] is the app name when the package manager can resolve it. */
+private class ProcInfo(val pid: Int, val uid: Int, val rssKb: Long, val name: String, val label: String?) {
+    /** Regular apps run as appId 10000..19999 (plus userId * 100000 on secondary users); isolated and system uids are not apps. */
+    val isApp: Boolean get() = uid % 100000 in 10000..19999
+}
+
 // ---- vector icons drawn on a 24-unit grid, so there are no drawable resources to ship ----
 private enum class Ico { MINIMIZE, CLOSE, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, LOCK, UNLOCK, UNLOCK_ALL, FUNNEL, PENCIL, FUZZY, MORE }
 
@@ -329,6 +338,16 @@ class OverlayService : Service() {
     private var miniX = 0
     private var miniY = 0
     private var lastPkg = ""
+    private var currentPid: String? = null
+
+    // process picker
+    private var pickerOpen = false
+    private var procs: List<ProcInfo> = emptyList()
+    private var procQuery = ""
+    private var procAppsOnly = true
+    private var pickListView: LinearLayout? = null
+    private var pickNote: TextView? = null
+    private val iconCache = HashMap<String, Drawable?>()
 
     // fuzzy search: the scanner holds a snapshot and reports only a candidate count until the list fits in memory
     private var fuzzy = false
@@ -537,8 +556,9 @@ class OverlayService : Service() {
         }
     }
 
-    // ---- target (process) state: the bar shows the attached package; the manual entry stands in for the future picker ----
+    // ---- target (process) state: the bar shows the attached process; tapping it opens the process picker ----
     private fun setTarget(pkg: String?, pid: String? = null) {
+        currentPid = if (pkg == null) null else pid
         if (pkg == null) {
             tvTarget.typeface = fSans
             tvTarget.text = "Select process"
@@ -554,7 +574,7 @@ class OverlayService : Service() {
                 sb.setSpan(ForegroundColorSpan(COLOR_MUTED), from, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             tvTarget.text = sb
-            val icon = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+            val icon = runCatching { packageManager.getApplicationIcon(pkg.substringBefore(':')) }.getOrNull()
             if (icon != null) { ivTargetIcon.setImageDrawable(icon); ivTargetIcon.visibility = View.VISIBLE }
             else ivTargetIcon.visibility = View.GONE
         }
@@ -562,7 +582,7 @@ class OverlayService : Service() {
         paintDot(dotMini, pkg != null)
     }
 
-    /** The single entry point a future process picker replaces. */
+    /** Manual entry of a package name; the picker keeps it as a fallback row. */
     private fun openTargetEditor() {
         chip.visibility = View.GONE
         pkgRow.visibility = View.VISIBLE
@@ -584,18 +604,25 @@ class OverlayService : Service() {
         run("FIND $pkg") { r ->
             val last = r.last()
             if (!last.startsWith("OK")) { status(last); return@run }
-            val pid = last.split(" ")[1]
-            run("ATTACH $pid") { a ->
-                scannedType = null; hitCount = 0; pageOffset = 0; pageHits = emptyList()
-                fuzzy = false; savedMode = false; saved.clear()  // addresses belong to the previous process
-                hideEditBar()
-                updatePager()
-                val ok = a.last().startsWith("OK")
-                if (ok) { lastPkg = pkg; setTarget(pkg, pid) } else setTarget(null)
-                showEmpty(if (ok) "Attached. Enter a value and press Scan" else "Not attached")
-                status(a.last())
-                if (ok) closeTargetEditor()
-            }
+            attachPid(pkg, last.split(" ")[1])
+        }
+    }
+
+    /** Attaches the scanner to [pid] and resets everything that belonged to the previous target. [done] gets the outcome and the scanner's reply line. */
+    private fun attachPid(name: String, pid: String, done: (Boolean, String) -> Unit = { _, _ -> }) {
+        run("ATTACH $pid") { a ->
+            scannedType = null; hitCount = 0; pageOffset = 0; pageHits = emptyList()
+            fuzzy = false; savedMode = false; saved.clear()  // addresses belong to the previous process
+            hideEditBar()
+            updatePager()
+            val last = a.last()
+            val ok = last.startsWith("OK")
+            val target = if (ok) last.removePrefix("OK attached ").trim().ifEmpty { name } else name  // the scanner's own cmdline wins
+            if (ok) { lastPkg = target; setTarget(target, pid) } else setTarget(null)
+            showEmpty(if (ok) "Attached. Enter a value and press Scan" else "Not attached")
+            status(last)
+            if (ok) closeTargetEditor()
+            done(ok, last)
         }
     }
 
@@ -1036,6 +1063,12 @@ class OverlayService : Service() {
 
     private fun dismissPopup() {
         if (!::popupLayer.isInitialized) return
+        if (pickerOpen) {
+            pickerOpen = false
+            pickListView = null
+            pickNote = null
+            releaseFocus()  // the picker's search field made the window focusable
+        }
         popupLayer.visibility = View.GONE
         popupLayer.removeAllViews()
     }
@@ -1107,6 +1140,177 @@ class OverlayService : Service() {
             refresh()
         })
         showPopup(anchor, list, 190, openUp = true, alignEnd = true)
+    }
+
+    // ---- process picker: lists running processes from the scanner's PROCS command; a tap attaches to that exact pid ----
+    private fun appLabel(procName: String): String? = runCatching {
+        val pm = packageManager
+        pm.getApplicationInfo(procName.substringBefore(':'), 0).loadLabel(pm).toString()
+    }.getOrNull()
+
+    private fun parseProcs(r: List<String>): List<ProcInfo> {
+        val me = android.os.Process.myPid()
+        val out = ArrayList<ProcInfo>()
+        for (l in r) {
+            if (!l.startsWith("S ")) continue
+            val p = l.split(' ', limit = 5)
+            if (p.size < 5) continue
+            val pid = p[1].toIntOrNull() ?: continue
+            val uid = p[2].toIntOrNull() ?: continue
+            val rss = p[3].toLongOrNull() ?: continue
+            val name = p[4]
+            if (pid == me || name.isEmpty()) continue
+            val isApp = uid % 100000 in 10000..19999
+            out.add(ProcInfo(pid, uid, rss, name, if (isApp) appLabel(name) else null))
+        }
+        return out
+    }
+
+    private fun appIcon(procName: String): Drawable? {
+        val base = procName.substringBefore(':')
+        if (!iconCache.containsKey(base)) iconCache[base] = runCatching { packageManager.getApplicationIcon(base) }.getOrNull()
+        val d = iconCache[base] ?: return null
+        return d.constantState?.newDrawable(resources) ?: d  // one instance per row: processes of the same app can share a package
+    }
+
+    private fun openProcessPicker() {
+        val p = panel ?: return
+        releaseFocus()
+        dismissPopup()
+        pickerOpen = true
+        procQuery = ""
+        iconCache.clear()
+
+        val loc = IntArray(2)
+        chip.getLocationInWindow(loc)
+        val top = loc[1] + chip.height
+        val headerH = dp(44)
+        val noteH = dp(24)
+        val listMaxH = maxOf(p.height - top - dp(8) - headerH - noteH - 2 * HAIRLINE_PX, dp(80))
+
+        val etPick = edit("Search apps, packages or pid", 13f) { }.apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) { procQuery = s?.toString().orEmpty(); renderProcessList() }
+            })
+        }
+        lateinit var btnApps: TextView
+        btnApps = flatBtn(if (procAppsOnly) "Apps" else "All") {
+            procAppsOnly = !procAppsOnly
+            btnApps.text = if (procAppsOnly) "Apps" else "All"
+            renderProcessList()
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(etPick, params(0, MATCH, 1f))
+            addView(btnApps, params(WRAP, dp(28)).apply { rightMargin = dp(4) })
+            addView(flatBtn("Reload") { loadProcesses() }, params(WRAP, dp(28)).apply { rightMargin = dp(4) })
+            addView(iconBtn(Ico.CLOSE, COLOR_MUTED, 14) { dismissPopup() }, params(dp(36), MATCH))
+        }
+        val note = label("", 10f, COLOR_MUTED).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(14), 0, dp(14), 0)
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = MaxHeightScroll(this, listMaxH).apply {
+            isVerticalScrollBarEnabled = false
+            addView(list)
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = outlined(COLOR_SURFACE, COLOR_HAIR, 4)
+            isClickable = true
+            addView(header, params(MATCH, headerH))
+            addView(hairline(), params(MATCH, HAIRLINE_PX))
+            addView(note, params(MATCH, noteH))
+            addView(hairline(), params(MATCH, HAIRLINE_PX))
+            addView(scroll, params(MATCH, WRAP))
+        }
+        pickListView = list
+        pickNote = note
+        popupLayer.removeAllViews()
+        popupLayer.addView(sheet, FrameLayout.LayoutParams(p.width - dp(16), WRAP).apply {
+            gravity = Gravity.TOP or Gravity.START
+            topMargin = top
+            leftMargin = dp(8)
+        })
+        popupLayer.visibility = View.VISIBLE
+        loadProcesses()
+    }
+
+    private fun loadProcesses() {
+        pickNote?.text = "Loading processes…"
+        runCatching {
+            worker.execute {
+                val r = scanner.command("PROCS")
+                val parsed = parseProcs(r)  // resolves app labels, so it stays off the UI thread
+                ui.post {
+                    if (panel != null && pickerOpen) {
+                        val last = r.last()
+                        if (last.startsWith("OK")) { procs = parsed; renderProcessList() }
+                        if (!last.startsWith("OK")) { pickNote?.text = last }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun renderProcessList() {
+        val list = pickListView ?: return
+        val q = procQuery.trim().lowercase()
+        val shown = procs
+            .filter { !procAppsOnly || it.isApp }
+            .filter { q.isEmpty() || it.name.lowercase().contains(q) || it.label?.lowercase()?.contains(q) == true || it.pid.toString().contains(q) }
+            .sortedWith(compareByDescending<ProcInfo> { it.isApp }.thenBy { (it.label ?: it.name).lowercase() }.thenBy { it.pid })
+        val cap = 200
+        list.removeAllViews()
+        list.addView(menuRow(null, 0, "Enter package name…", null, false) { dismissPopup(); openTargetEditor() })
+        shown.take(cap).forEach { list.addView(procRow(it)) }
+        pickNote?.text = when {
+            procs.isEmpty() -> "No processes returned"
+            shown.isEmpty() -> if (procAppsOnly) "No matching apps. Try All" else "No matching processes"
+            shown.size > cap -> "${shown.size} of ${procs.size} processes · showing first $cap, refine the search"
+            else -> "${shown.size} of ${procs.size} processes"
+        }
+    }
+
+    private fun procRow(p: ProcInfo): View {
+        val current = p.pid.toString() == currentPid
+        val icon = if (p.isApp) appIcon(p.name) else null
+        val size = formatBytes(p.rssKb * 1024)
+        val sub = if (p.label != null) "${p.name}  ·  pid ${p.pid}  ·  $size" else "pid ${p.pid}  ·  $size"
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            background = flatRipple(0)
+            isClickable = true
+            setOnClickListener { pickProcess(p) }
+            addView(View(this@OverlayService).apply { setBackgroundColor(if (current) COLOR_ACCENT else 0) }, params(dp(2), MATCH))
+            addView(ImageView(this@OverlayService).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                if (icon != null) setImageDrawable(icon)
+            }, params(dp(28), dp(28)).apply { leftMargin = dp(12); rightMargin = dp(10) })
+            val texts = LinearLayout(this@OverlayService).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(7), dp(12), dp(7))
+                addView(label(p.label ?: p.name, 13f, COLOR_TEXT, medium = true).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END })
+                addView(mono(sub, 10f, COLOR_MUTED).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END }, params(WRAP, WRAP).apply { topMargin = dp(1) })
+            }
+            addView(texts, params(0, WRAP, 1f))
+        }
+    }
+
+    private fun pickProcess(p: ProcInfo) {
+        pickNote?.text = "Attaching to ${p.name}…"
+        attachPid(p.name, p.pid.toString()) { ok, reply ->
+            if (ok) { dismissPopup() }
+            if (!ok) { pickNote?.text = reply }  // on failure the list stays open; Reload refreshes it
+        }
     }
 
     // ---- memory ranges: which mappings the next scan reads (scanner RANGES / REGIONS commands) ----
@@ -1200,7 +1404,7 @@ class OverlayService : Service() {
             setPadding(dp(12), 0, dp(8), 0)
             background = flatRipple(0)
             isClickable = true
-            setOnClickListener { releaseFocus(); openTargetEditor() }
+            setOnClickListener { releaseFocus(); openProcessPicker() }
             addView(dotTarget, params(dp(7), dp(7)).apply { rightMargin = dp(8) })
             addView(ivTargetIcon, params(dp(18), dp(18)).apply { rightMargin = dp(8) })
             addView(tvTarget, params(0, WRAP, 1f))
