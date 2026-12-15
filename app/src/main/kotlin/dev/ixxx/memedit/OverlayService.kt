@@ -358,6 +358,14 @@ class OverlayService : Service() {
 
     private val hideStatus = Runnable { if (::statusBar.isInitialized) statusBar.visibility = View.GONE }
 
+    // Live values: the rows on screen are re-read from the target on a timer, so changes made by the game show up
+    // without pressing anything. One poll is in flight at a time; it is dropped if the page changed meanwhile.
+    private val livePollMs = 500L
+    private val livePoll = Runnable { liveTick() }
+    private var pollInFlight = false
+    private var pollPaused = false   // set when the scanner lost the target; cleared by the next user-driven refresh
+    private var busyScans = 0        // scans / filters running on the worker; no polling meanwhile
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -369,6 +377,7 @@ class OverlayService : Service() {
         miniX = dp(8)
         miniY = dp(120)
         buildPanel()
+        ui.postDelayed(livePoll, livePollMs)
         worker.execute {
             val r = scanner.start()
             ui.post { status(if (r == "OK pong uid=0") "Root scanner ready" else "Scanner: $r") }
@@ -664,7 +673,8 @@ class OverlayService : Service() {
     /** Like [run], but the scanner's progress lines drive the bar and the status text while the command works. */
     private fun runProgress(cmd: String, label: String, done: (List<String>) -> Unit) {
         setProgress(0f)
-        runCatching {
+        busyScans++
+        val queued = runCatching {
             worker.execute {
                 val r = scanner.command(cmd) { d, t ->
                     ui.post {
@@ -676,6 +686,7 @@ class OverlayService : Service() {
                     }
                 }
                 ui.post {
+                    busyScans = maxOf(0, busyScans - 1)
                     if (panel != null) {
                         setProgress(-1f)
                         done(r)
@@ -683,6 +694,7 @@ class OverlayService : Service() {
                 }
             }
         }
+        if (queued.isFailure) busyScans = maxOf(0, busyScans - 1)
     }
 
     /** " · 0.84 s, 8 threads" from the scanner's "I <size> <ms> <threads>" line, or "" when there is none. */
@@ -791,6 +803,7 @@ class OverlayService : Service() {
     }
 
     private fun applyHits(hits: List<Hit>) {
+        pollPaused = false
         pageHits = hits
         val sel = selected
         selected = if (sel == null) null else hits.firstOrNull { it.addr == sel.addr }
@@ -892,7 +905,7 @@ class OverlayService : Service() {
             tag = h.addr
             background = flatRipple(if (h.addr == selected?.addr) COLOR_SURFACE else 0)
             isClickable = true
-            setOnClickListener { releaseFocus(); openEditBar(h) }
+            setOnClickListener { releaseFocus(); openEditBar(liveHit(h)) }
         }
         row.addView(mono(h.addr, 12f, COLOR_MUTED).apply { isSingleLine = true }, params(0, WRAP, COL_ADDR))
         row.addView(
@@ -901,10 +914,68 @@ class OverlayService : Service() {
         )
         row.addView(mono(kindCode(h.kind), 11f, kindTone(h.kind), bold = true).apply { isSingleLine = true }, params(0, WRAP, COL_TYPE))
         row.addView(
-            iconBtn(if (h.frozen) Ico.LOCK else Ico.UNLOCK, if (h.frozen) COLOR_LIVE else COLOR_MUTED, 16) { toggleLock(h) },
+            iconBtn(if (h.frozen) Ico.LOCK else Ico.UNLOCK, if (h.frozen) COLOR_LIVE else COLOR_MUTED, 16) { toggleLock(liveHit(h)) },
             params(dp(LOCK_COL_DP), MATCH),
         )
         return row
+    }
+
+    // ---- live values ----
+    /** The newest known state of [h]'s row (rows keep the Hit they were built with, which goes stale between polls). */
+    private fun liveHit(h: Hit): Hit = pageHits.firstOrNull { it.addr == h.addr } ?: h
+
+    private fun liveTick() {
+        ui.postDelayed(livePoll, livePollMs)
+        if (panel == null || minimized || pollInFlight || pollPaused || busyScans > 0 || fuzzy) return
+        val snapshot = pageHits
+        if (snapshot.isEmpty() || (!savedMode && scannedType == null)) return
+        val offset = pageOffset
+        val inSaved = savedMode
+        pollInFlight = true
+        val queued = runCatching {
+            worker.execute {
+                val fresh = ArrayList<Hit>()
+                var err: String? = null
+                if (inSaved) {
+                    for (h in snapshot) {
+                        val r = scanner.command("READ ${h.addr} ${h.kind}")
+                        val nh = r.firstNotNullOfOrNull { parseHitLine(it) }
+                        if (nh != null) fresh.add(nh) else { fresh.add(Hit(h.addr, h.kind, false, "?")); if (err == null) err = r.lastOrNull() }
+                    }
+                } else {
+                    val r = scanner.command("LIST $offset $pageSize")
+                    r.mapNotNullTo(fresh) { parseHitLine(it) }
+                    val last = r.lastOrNull()
+                    if (last != null && last.startsWith("ERR")) err = last
+                }
+                val e = err
+                ui.post {
+                    pollInFlight = false
+                    if (panel != null && pageHits === snapshot && pageOffset == offset && savedMode == inSaved) applyLive(fresh, e)
+                }
+            }
+        }
+        if (queued.isFailure) pollInFlight = false
+    }
+
+    /** Updates the value texts in place (no rebuild, so taps, the edit bar and its text are untouched). */
+    private fun applyLive(fresh: List<Hit>, err: String?) {
+        if (err != null && (err.contains("not attached") || err.contains("(detached)"))) {
+            pollPaused = true
+            status(err)
+            return
+        }
+        // Rows are matched by address and order; anything else means the list changed under the poll, so drop it.
+        if (fresh.size != pageHits.size || fresh.indices.any { fresh[it].addr != pageHits[it].addr }) return
+        pageHits = fresh
+        selected = selected?.let { s -> fresh.firstOrNull { it.addr == s.addr } }
+        val byAddr = fresh.associateBy { it.addr }
+        for (i in 0 until results.childCount) {
+            val row = results.getChildAt(i) as? LinearLayout ?: continue
+            val h = byAddr[row.tag as? String ?: continue] ?: continue
+            val tv = row.getChildAt(1) as? TextView ?: continue
+            if (tv.text.toString() != h.value) tv.text = h.value
+        }
     }
 
     private fun highlightRows() {
