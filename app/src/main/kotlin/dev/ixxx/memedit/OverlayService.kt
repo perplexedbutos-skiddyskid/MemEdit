@@ -1259,22 +1259,33 @@ class OverlayService : Service() {
         }
     }
 
+    /** [q] is lowercase. Every word must appear in the process name, app label or pid; a squashed form also matches "animalrestaurant" for "animal restaurant". */
+    private fun procMatches(p: ProcInfo, q: String): Boolean {
+        if (q.isEmpty()) return true
+        val hay = "${p.name} ${p.label.orEmpty()} ${p.pid}".lowercase()
+        if (q.split(' ').filter { it.isNotEmpty() }.all { hay.contains(it) }) return true
+        return hay.filter { it.isLetterOrDigit() }.contains(q.filter { it.isLetterOrDigit() })
+    }
+
     private fun renderProcessList() {
         val list = pickListView ?: return
         val q = procQuery.trim().lowercase()
         val shown = procs
             .filter { !procAppsOnly || it.isApp }
-            .filter { q.isEmpty() || it.name.lowercase().contains(q) || it.label?.lowercase()?.contains(q) == true || it.pid.toString().contains(q) }
+            .filter { procMatches(it, q) }
             .sortedWith(compareByDescending<ProcInfo> { it.isApp }.thenBy { (it.label ?: it.name).lowercase() }.thenBy { it.pid })
         val cap = 200
         list.removeAllViews()
         list.addView(menuRow(null, 0, "Enter package name…", null, false) { dismissPopup(); openTargetEditor() })
         shown.take(cap).forEach { list.addView(procRow(it)) }
+        // without package visibility the package manager hides most installed apps, so names and icons stay blank
+        val noVisibility = checkSelfPermission("android.permission.QUERY_ALL_PACKAGES") != android.content.pm.PackageManager.PERMISSION_GRANTED
+        val hint = if (noVisibility) " · QUERY_ALL_PACKAGES missing: icons limited" else ""
         pickNote?.text = when {
             procs.isEmpty() -> "No processes returned"
             shown.isEmpty() -> if (procAppsOnly) "No matching apps. Try All" else "No matching processes"
-            shown.size > cap -> "${shown.size} of ${procs.size} processes · showing first $cap, refine the search"
-            else -> "${shown.size} of ${procs.size} processes"
+            shown.size > cap -> "${shown.size} of ${procs.size} processes · showing first $cap, refine the search$hint"
+            else -> "${shown.size} of ${procs.size} processes$hint"
         }
     }
 
