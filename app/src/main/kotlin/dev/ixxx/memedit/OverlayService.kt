@@ -1210,6 +1210,7 @@ class OverlayService : Service() {
             if (hitCount > 0) pageOffset = ((hitCount - 1) / pageSize) * pageSize
             refresh()
         })
+        list.addView(menuRow(null, 0, "Speed hack / time jump…", null, false) { dismissPopup(); showSpeedPopup(anchor) })
         showPopup(anchor, list, 190, openUp = true, alignEnd = true)
     }
 
@@ -1385,6 +1386,58 @@ class OverlayService : Service() {
             }
             addView(texts, params(0, WRAP, 1f))
         }
+    }
+
+    // ---- speed hack and time jump (arm64): scanner SPEED, JUMP and TIMERS commands ----
+    private val timerNames = linkedMapOf(
+        "mono" to "Monotonic", "raw" to "Monotonic raw", "coarse" to "Monotonic coarse",
+        "boot" to "Boot time", "real" to "Wall clock", "gtod" to "gettimeofday",
+    )
+    private val selectedTimers = mutableSetOf("mono", "raw", "coarse", "boot")
+    private var timerCalls = emptyMap<String, Long>()
+
+    private fun timerCommand(cmd: String) {
+        releaseFocus()
+        dismissPopup()
+        if (selectedTimers.isEmpty()) { status("Select at least one timer"); return }
+        status("Working…")
+        run("$cmd ${selectedTimers.joinToString(",")}") { r -> status(r.last()) }
+    }
+
+    private fun showSpeedPopup(anchor: View) {
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(sectionLabel("Timers"))
+        timerNames.forEach { (key, title) ->
+            val calls = timerCalls[key]
+            val sub = if (calls == null) null else if (calls > 0) "active" else "not used"
+            list.addView(menuRow(if (key in selectedTimers) "✓" else " ", COLOR_TEXT, title, sub, (calls ?: 0) > 0) {
+                if (!selectedTimers.remove(key)) selectedTimers.add(key)
+                showSpeedPopup(anchor)
+            })
+        }
+        list.addView(menuRow(null, 0, "Check which are active", null, false) {
+            status("Checking timers…")
+            run("TIMERS") { r ->
+                timerCalls = r.filter { it.startsWith("T ") }.map { it.split(" ") }.associate { it[1] to it[2].toLong() }
+                status(r.last())
+                if (r.last().startsWith("OK")) showSpeedPopup(anchor)
+            }
+        })
+        list.addView(sectionLabel("Speed"))
+        listOf("0.5", "1", "1.5", "2", "3", "5", "10").forEach { v ->
+            list.addView(menuRow(null, 0, if (v == "1") "1x (normal)" else "${v}x", null, false) { timerCommand("SPEED $v") })
+        }
+        list.addView(sectionLabel("Time jump (seconds)"))
+        lateinit var seconds: EditText
+        val jump = {
+            val v = seconds.text.toString().trim().toDoubleOrNull()
+            if (v != null && v > 0 && v <= 1e7) timerCommand("JUMP $v") else status("Enter seconds, for example 60 or 0.5")
+        }
+        seconds = edit("e.g. 3600", onGo = jump)
+        seconds.setOnClickListener { focusField(seconds) }
+        list.addView(seconds, params(MATCH, dp(36)).apply { leftMargin = dp(14); rightMargin = dp(14) })
+        list.addView(menuRow(null, 0, "Jump", null, false) { jump() })
+        showPopup(anchor, list, 220, openUp = true, alignEnd = true)
     }
 
     private fun pickProcess(p: ProcInfo) {

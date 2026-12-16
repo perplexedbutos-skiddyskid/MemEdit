@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
@@ -19,10 +20,14 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <cstddef>
 #include <string>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
+#include <ctime>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1550,6 +1555,8 @@ void cmdUnfreeze(std::istringstream& is) {
   reply("OK");
 }
 
+#include "speed.h"
+
 }  // namespace
 
 int main() {
@@ -1575,6 +1582,9 @@ int main() {
     else if (cmd == "RANGES") cmdRanges(is);
     else if (cmd == "REGIONS") cmdRegions();
     else if (cmd == "THREADS") cmdThreads(is);
+    else if (cmd == "SPEED") cmdSpeedOrJump(is, false);
+    else if (cmd == "JUMP") cmdSpeedOrJump(is, true);
+    else if (cmd == "TIMERS") cmdTimers();
     else if (cmd == "WRITE") cmdWriteOrFreeze(is, false);
     else if (cmd == "FREEZE") cmdWriteOrFreeze(is, true);
     else if (cmd == "UNFREEZE") cmdUnfreeze(is);

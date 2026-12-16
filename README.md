@@ -26,8 +26,18 @@ Text UTF-16LE, HEX, Text UTF-8 + UTF-16LE, ARM (x32), Thumb, ARM (x64).
   There is no assembler or disassembler yet, so mnemonics are not accepted or shown.
 - Next scan on byte sequences: `eq` re-checks the original pattern, `changed`/`unchanged` compare the bytes, `inc`/`dec` are rejected.
 
+## Speed hack and time jump (arm64 only)
+Attach to the game, open the more menu, **Speed hack / time jump…**.
+- **Timers:** choose what to change. **Check which are active** marks the ones the game is calling.
+  Wall clock and gettimeofday are off by default, as changing them can upset network connections.
+- **Speed:** selected timers run at that factor. 1x returns to normal speed.
+- **Time jump:** enter seconds (fractions allowed). Selected timers skip forward once.
+- Only native calls from the game's own libraries are changed. Java timers and server time are not.
+- Apply again after the game loads more libraries. The hook stays until the game restarts.
+- Timed waits inside game libraries can stall or spin. If the game freezes, restart it.
+
 ## Scanner protocol (stdin lines, replies end with an OK or ERR line)
-PING | FIND <process> | ATTACH <pid> | NEXT <eq [v]|changed|unchanged|inc|dec> | COUNT | RESET | UNFREEZE <hexaddr> | UNFREEZEALL | QUIT
+PING | SPEED <0.1-16> [timers] | JUMP <seconds> [timers] | TIMERS | FIND <process> | ATTACH <pid> | NEXT <eq [v]|changed|unchanged|inc|dec> | COUNT | RESET | UNFREEZE <hexaddr> | UNFREEZEALL | QUIT
 SCAN <auto|i8|i16|i32|i64|f32|f64|xor> <v> | SCAN <utf8|utf16|hex|arm32|thumb|arm64> <hexbytes> | SCAN textall <utf8hex> <utf16hex>
 LIST <start> <count>  ->  `H <hexaddr> <kind> <F|U> <value>` lines (sequences: `HEX|preview`)
 WRITE <hexaddr> <kind> <value|hexbytes> | FREEZE <hexaddr> <kind> <value|hexbytes>   (kind: i8 i16 i32 i64 f32 f64 xor utf8 utf16 hex arm32 thumb arm64)
